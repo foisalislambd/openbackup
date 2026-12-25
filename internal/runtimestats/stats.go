@@ -52,5 +52,13 @@ func Dump(path string) {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(path, append(raw, '\n'), 0o644)
+	// Write via a temp file + rename so a benchmark reader never sees a
+	// half-written snapshot, and keep it owner-only like other agent state.
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+	}
 }

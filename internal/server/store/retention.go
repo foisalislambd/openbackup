@@ -32,7 +32,7 @@ func (db *DB) SnapshotsForRetention(ctx context.Context) ([]RetentionRow, error)
 		       u.retention_days, u.keep_daily, u.keep_weekly, u.keep_monthly
 		FROM snapshots s JOIN users u ON u.id = s.user_id
 		WHERE s.status = ?
-		ORDER BY s.device_id, s.started_at DESC`, api.SnapshotStatusComplete)
+		ORDER BY s.device_id, s.started_at DESC, s.rowid DESC`, api.SnapshotStatusComplete)
 	if err != nil {
 		return nil, err
 	}
@@ -111,6 +111,74 @@ func (db *DB) DeleteSnapshotCascade(ctx context.Context, snapshotID string) (int
 		}
 	}
 	return len(ids), tx.Commit()
+}
+
+// DeleteExpiredSnapshotCascade is DeleteSnapshotCascade for retention: it
+// refuses to delete a subtree that contains a pinned snapshot or a snapshot
+// still running. The retention planner already keeps ancestors of kept
+// snapshots, but a backup that started after the plan was made can chain onto
+// a snapshot the plan decided to expire; deleting its base mid-backup would
+// destroy the in-flight backup. Refusing costs one maintenance pass of delay.
+func (db *DB) DeleteExpiredSnapshotCascade(ctx context.Context, snapshotID string) (int, error) {
+	tx, err := db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		WITH RECURSIVE tree(id) AS (
+			SELECT ? UNION ALL
+			SELECT s.id FROM snapshots s JOIN tree t ON s.parent_id = t.id
+		)
+		SELECT snapshots.id, snapshots.status, snapshots.pinned
+		FROM tree JOIN snapshots ON snapshots.id = tree.id`, snapshotID)
+	if err != nil {
+		return 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id, status string
+		var pinned int
+		if err := rows.Scan(&id, &status, &pinned); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if pinned != 0 || status == string(api.SnapshotStatusRunning) {
+			rows.Close()
+			return 0, nil
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM snapshots WHERE id = ?`, id); err != nil {
+			return 0, err
+		}
+	}
+	return len(ids), tx.Commit()
+}
+
+// DeleteFailedSnapshotsOlderThan removes failed snapshots past the given age.
+// A failed snapshot can never be a delta parent and can never be restored,
+// but its entry and chunk-reference rows pin blobs against GC forever if it
+// is kept. The age keeps recent failures visible in the dashboard for
+// diagnosis. Descendants cannot exist (a parent must be complete), so a plain
+// delete with cascading rows is enough.
+func (db *DB) DeleteFailedSnapshotsOlderThan(ctx context.Context, age time.Duration) (int64, error) {
+	cutoff := toMillis(time.Now().UTC().Add(-age))
+	res, err := db.sql.ExecContext(ctx,
+		`DELETE FROM snapshots WHERE status = ? AND MAX(started_at, COALESCE(completed_at, 0)) < ? AND pinned = 0`,
+		api.SnapshotStatusFailed, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // CountRows returns the row count of a whitelisted table, for the status page.

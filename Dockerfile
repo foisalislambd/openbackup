@@ -14,7 +14,7 @@ COPY VERSION.md /VERSION.md
 # Dependencies are copied on their own so a change to the app does not reinstall
 # them on every build.
 COPY web/package.json web/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 
 COPY web/ ./
 RUN npm run build
@@ -24,9 +24,15 @@ FROM golang:1.26-alpine AS build
 
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
-COPY . .
+# Only what the server build reads. Copying the whole tree would put docs,
+# the desktop app and any stray local file into the build stage and bust the
+# layer cache on changes the binary does not depend on.
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+COPY scripts/read-version.sh scripts/go-ldflags.sh ./scripts/
+COPY VERSION.md ./
 # The export lands where //go:embed expects it, so the binary carries the UI.
 COPY --from=web /web/dist/ ./internal/server/web/dist/
 
@@ -42,7 +48,9 @@ ARG DATE=
 # This shell is /bin/sh inside the image. BuildKit does not rewrite "$$" the
 # way Make does, so "$$(" is a syntax error there. Use ordinary shell "$".
 ENV CGO_ENABLED=0
-RUN set -eu; \
+RUN --mount=type=cache,target=/root/.cache/go-build \
+	--mount=type=cache,target=/go/pkg/mod \
+	set -eu; \
 	file_ver=v$(sh scripts/read-version.sh VERSION.md); \
 	if [ -n "${VERSION-}" ] && [ "${VERSION-}" != "$file_ver" ]; then \
 		echo "VERSION=${VERSION-} does not match VERSION.md ($file_ver)"; \
@@ -56,6 +64,11 @@ RUN set -eu; \
 
 # --- 3. Runtime -------------------------------------------------------------
 FROM gcr.io/distroless/static-debian12:nonroot
+
+LABEL org.opencontainers.image.title="OpenBackup" \
+	org.opencontainers.image.description="Self-hosted backup server" \
+	org.opencontainers.image.source="https://github.com/foisalislambd/openbackup" \
+	org.opencontainers.image.licenses="MIT"
 
 COPY --from=build /out/openbackup-server /usr/local/bin/openbackup-server
 
@@ -75,10 +88,13 @@ ENV OPENBACKUP_DATA_DIR=/data \
 EXPOSE 18200
 USER nonroot:nonroot
 
-# The server's own check subcommand verifies the database and blob store, which
-# is a more useful signal than a TCP connect.
+# The binary probes its own /api/v1/health endpoint (the image has no shell
+# or curl), so "healthy" means the server is actually answering.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 	CMD ["/usr/local/bin/openbackup-server", "health"]
 
+# The server shuts down gracefully on SIGTERM (30s for in-flight uploads);
+# compose files should allow at least that long before SIGKILL.
+STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/openbackup-server"]
 CMD ["serve"]

@@ -8,11 +8,16 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/foisalislambd/openbackup/internal/server/auth"
 )
 
 // Config is the server configuration.
@@ -86,11 +91,11 @@ func Default() Config {
 // Load builds a configuration from the environment, applying defaults.
 func Load() (Config, error) {
 	cfg := Default()
-	cfg.Addr = env("OPENBACKUP_ADDR", cfg.Addr)
+	cfg.Addr = strings.TrimSpace(env("OPENBACKUP_ADDR", cfg.Addr))
 	cfg.DataDir = env("OPENBACKUP_DATA_DIR", cfg.DataDir)
-	cfg.PublicURL = strings.TrimRight(env("OPENBACKUP_PUBLIC_URL", cfg.PublicURL), "/")
-	cfg.LogLevel = env("OPENBACKUP_LOG_LEVEL", cfg.LogLevel)
-	cfg.AdminEmail = env("OPENBACKUP_ADMIN_EMAIL", "")
+	cfg.PublicURL = normalizePublicURL(env("OPENBACKUP_PUBLIC_URL", cfg.PublicURL))
+	cfg.LogLevel = strings.ToLower(strings.TrimSpace(env("OPENBACKUP_LOG_LEVEL", cfg.LogLevel)))
+	cfg.AdminEmail = auth.NormalizeEmail(env("OPENBACKUP_ADMIN_EMAIL", ""))
 	cfg.AdminPassword = env("OPENBACKUP_ADMIN_PASSWORD", "")
 
 	var err error
@@ -106,7 +111,7 @@ func Load() (Config, error) {
 	if cfg.RequireEncryption, err = envBool("OPENBACKUP_REQUIRE_ENCRYPTION", cfg.RequireEncryption); err != nil {
 		return cfg, err
 	}
-	if cfg.SecureCookies, err = envBool("OPENBACKUP_SECURE_COOKIES", strings.HasPrefix(cfg.PublicURL, "https://")); err != nil {
+	if cfg.SecureCookies, err = envBool("OPENBACKUP_SECURE_COOKIES", publicURLIsHTTPS(cfg.PublicURL)); err != nil {
 		return cfg, err
 	}
 	if cfg.SessionTTL, err = envDuration("OPENBACKUP_SESSION_TTL", cfg.SessionTTL); err != nil {
@@ -137,21 +142,111 @@ func Load() (Config, error) {
 }
 
 // Validate checks the configuration for values that would fail at runtime.
+// The documentation promises an invalid value fails at startup naming the
+// problem, rather than being silently ignored — a silently ignored limit is
+// worse than a crash, because the operator believes it is in force. In
+// particular a non-positive MaxBodyBytes used to disable the request body
+// limit entirely, and a negative quota was read as "unlimited".
 func (c *Config) Validate() error {
 	if c.Addr == "" {
 		return errors.New("config: listen address must not be empty")
 	}
+	if _, err := net.ResolveTCPAddr("tcp", c.Addr); err != nil {
+		return fmt.Errorf("config: listen address %q is not a valid host:port: %w", c.Addr, err)
+	}
 	if c.DataDir == "" {
 		return errors.New("config: data directory must not be empty")
 	}
-	if c.RetentionDays < 0 {
-		return errors.New("config: retention days must not be negative")
+	if c.PublicURL != "" {
+		if err := validatePublicURL(c.PublicURL); err != nil {
+			return err
+		}
+	}
+	switch strings.ToLower(c.LogLevel) {
+	case "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("config: OPENBACKUP_LOG_LEVEL %q must be debug, info, warn or error", c.LogLevel)
+	}
+	if c.RetentionDays < 0 || c.RetentionDays > 3650 {
+		return errors.New("config: retention days must be between 0 (keep forever) and 3650")
 	}
 	if c.MaxChunkBytes <= 0 {
 		return errors.New("config: max chunk bytes must be positive")
 	}
-	if c.AdminPassword != "" && c.AdminEmail == "" {
-		return errors.New("config: OPENBACKUP_ADMIN_PASSWORD requires OPENBACKUP_ADMIN_EMAIL")
+	if c.MaxBodyBytes <= 0 {
+		return errors.New("config: max body bytes must be positive")
+	}
+	if c.QuotaBytes < 0 {
+		return errors.New("config: quota bytes must not be negative (0 means unlimited)")
+	}
+	if c.UploadBudgetBytes < 0 {
+		return errors.New("config: upload budget must not be negative (0 means the default)")
+	}
+	if c.SessionTTL <= 0 || c.SessionTTL > 365*24*time.Hour {
+		return errors.New("config: session TTL must be between 1ns and 8760h")
+	}
+	if c.JoinTokenTTL <= 0 || c.JoinTokenTTL > 30*24*time.Hour {
+		return errors.New("config: join token TTL must be between 1ns and 720h")
+	}
+	if c.GCInterval <= 0 {
+		return errors.New("config: GC interval must be positive")
+	}
+	if (c.AdminEmail == "") != (c.AdminPassword == "") {
+		// Half-configured bootstrap used to be silently ignored, leaving the
+		// first-run setup screen open to whoever found the server first while
+		// the operator believed an admin already existed.
+		return errors.New("config: OPENBACKUP_ADMIN_EMAIL and OPENBACKUP_ADMIN_PASSWORD must be set together")
+	}
+	if c.AdminEmail != "" {
+		if err := auth.ValidateEmail(c.AdminEmail); err != nil {
+			return fmt.Errorf("config: OPENBACKUP_ADMIN_EMAIL: %w", err)
+		}
+	}
+	return nil
+}
+
+// normalizePublicURL trims whitespace and trailing slashes and lower-cases
+// the scheme and host, so "HTTPS://Backup.Example.com/" is recognised as
+// https (and therefore turns on Secure cookies) instead of silently not.
+func normalizePublicURL(raw string) string {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return raw
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	return strings.TrimRight(u.String(), "/")
+}
+
+func publicURLIsHTTPS(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && strings.EqualFold(u.Scheme, "https")
+}
+
+// validatePublicURL rejects values that would produce broken enrolment
+// commands or misleading cookie flags: a non-http(s) scheme, a missing host,
+// embedded credentials, or a query/fragment (the value is a base URL that
+// paths are appended to, and it is printed into a copy-paste shell command).
+func validatePublicURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("config: OPENBACKUP_PUBLIC_URL %q is not a valid URL: %w", raw, err)
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("config: OPENBACKUP_PUBLIC_URL %q must start with http:// or https://", raw)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("config: OPENBACKUP_PUBLIC_URL %q has no host", raw)
+	}
+	if u.User != nil {
+		return errors.New("config: OPENBACKUP_PUBLIC_URL must not contain credentials")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("config: OPENBACKUP_PUBLIC_URL must not contain a query or fragment")
+	}
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return errors.New("config: OPENBACKUP_PUBLIC_URL must not contain whitespace")
 	}
 	return nil
 }
@@ -174,7 +269,7 @@ func envBool(key string, def bool) (bool, error) {
 	if !ok || v == "" {
 		return def, nil
 	}
-	b, err := strconv.ParseBool(v)
+	b, err := strconv.ParseBool(strings.TrimSpace(v))
 	if err != nil {
 		return def, fmt.Errorf("config: %s must be a boolean: %w", key, err)
 	}
@@ -186,7 +281,7 @@ func envInt(key string, def int) (int, error) {
 	if !ok || v == "" {
 		return def, nil
 	}
-	n, err := strconv.Atoi(v)
+	n, err := strconv.Atoi(strings.TrimSpace(v))
 	if err != nil {
 		return def, fmt.Errorf("config: %s must be an integer: %w", key, err)
 	}
@@ -198,7 +293,7 @@ func envDuration(key string, def time.Duration) (time.Duration, error) {
 	if !ok || v == "" {
 		return def, nil
 	}
-	d, err := time.ParseDuration(v)
+	d, err := time.ParseDuration(strings.TrimSpace(v))
 	if err != nil {
 		return def, fmt.Errorf("config: %s must be a duration such as 30m or 24h: %w", key, err)
 	}
@@ -219,7 +314,10 @@ func envBytes(key string, def int64) (int64, error) {
 	return n, nil
 }
 
-// ParseBytes parses sizes such as "10", "512K", "4MiB", "2 GB".
+// ParseBytes parses sizes such as "10", "512K", "4MiB", "2 GB". Negative,
+// non-finite and overflowing values are rejected: strconv.ParseFloat happily
+// accepts "inf", "NaN" and hex floats, and converting those to int64 wraps
+// into a negative limit that downstream code reads as "unlimited".
 func ParseBytes(s string) (int64, error) {
 	s = strings.TrimSpace(strings.ToUpper(s))
 	if s == "" {
@@ -236,16 +334,50 @@ func ParseBytes(s string) (int64, error) {
 	for _, m := range multipliers {
 		if strings.HasSuffix(s, m.suffix) {
 			num := strings.TrimSpace(strings.TrimSuffix(s, m.suffix))
-			f, err := strconv.ParseFloat(num, 64)
-			if err != nil {
+			if !isDecimalNumber(num) {
 				return 0, fmt.Errorf("invalid size %q", s)
 			}
-			return int64(f * float64(m.factor)), nil
+			f, err := strconv.ParseFloat(num, 64)
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+				return 0, fmt.Errorf("invalid size %q", s)
+			}
+			scaled := f * float64(m.factor)
+			if scaled > float64(math.MaxInt64) {
+				return 0, fmt.Errorf("size %q is too large", s)
+			}
+			return int64(scaled), nil
 		}
+	}
+	if !isDecimalNumber(s) {
+		return 0, fmt.Errorf("invalid size %q", s)
 	}
 	n, err := strconv.ParseInt(s, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("invalid size %q", s)
 	}
 	return n, nil
+}
+
+// isDecimalNumber accepts only plain non-negative decimal notation: digits
+// with at most one fractional part. Signs, exponents, hex, underscores and
+// the words ParseFloat special-cases are all refused.
+func isDecimalNumber(s string) bool {
+	if s == "" {
+		return false
+	}
+	digits, dots := 0, 0
+	for _, c := range s {
+		switch {
+		case c >= '0' && c <= '9':
+			digits++
+		case c == '.':
+			dots++
+			if dots > 1 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return digits > 0
 }

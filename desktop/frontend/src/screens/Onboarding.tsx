@@ -69,6 +69,8 @@ export function Onboarding({
             onChange={(event) => setServer(event.target.value)}
             placeholder="https://backup.example.com"
             autoFocus
+            autoComplete="off"
+            autoCapitalize="off"
             spellCheck={false}
           />
         </Field>
@@ -78,6 +80,8 @@ export function Onboarding({
             value={code}
             onChange={(event) => setCode(event.target.value.toUpperCase())}
             placeholder="ABCD-EFGH-JKLM"
+            autoComplete="off"
+            autoCapitalize="characters"
             spellCheck={false}
             className="font-mono tracking-wide"
           />
@@ -111,6 +115,8 @@ export function Onboarding({
                   value={recoveryCode}
                   onChange={(event) => setRecoveryCode(event.target.value)}
                   placeholder="Recovery code from your other device"
+                  autoComplete="off"
+                  autoCapitalize="off"
                   spellCheck={false}
                   className="font-mono"
                 />
@@ -118,6 +124,14 @@ export function Onboarding({
             </div>
           )}
         </div>
+
+        {/^http:\/\//i.test(server.trim()) &&
+          !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])([:/]|$)/i.test(server.trim()) && (
+            <Notice tone="warn" title="This address is not encrypted">
+              The connection code and your backups would travel over plain HTTP, readable by
+              anyone on the network path. Use the server's https address if it has one.
+            </Notice>
+          )}
 
         {action.error && <Notice tone="bad" title="Could not connect">{action.error}</Notice>}
 

@@ -50,12 +50,18 @@ func classIndex(n int) int {
 }
 
 // Get returns a buffer of length n. Pair it with Put exactly once.
+//
+// The buffer is NOT zeroed: it may hold a previous chunk's bytes. Callers
+// must overwrite everything they later read (all current callers do), and
+// must not treat spare capacity as clean.
 func Get(n int) []byte {
 	if n < 0 {
 		n = 0
 	}
 	idx := classIndex(n)
-	if idx < 0 {
+	if idx < 0 || retained[idx] == 0 {
+		// Classes that are never retained gain nothing from rounding the
+		// allocation up to the class size.
 		return make([]byte, n)
 	}
 	b := &pools[idx]
@@ -89,6 +95,14 @@ func Put(b []byte) {
 	defer p.mu.Unlock()
 	if len(p.bufs) >= p.limit {
 		return
+	}
+	// Refuse a double Put of the same backing array: two later Gets would
+	// alias one buffer and corrupt each other's data. The retained lists
+	// are tiny, so the scan is free.
+	for _, held := range p.bufs {
+		if len(held) > 0 && &held[0] == &b[:cap(b)][0] {
+			return
+		}
 	}
 	p.bufs = append(p.bufs, b[:cap(b)])
 }

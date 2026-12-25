@@ -17,7 +17,8 @@ than the machine it protects.
 
 It is built not to. The agent yields above 70% CPU, pauses while a full-screen app
 is running, stays off metered connections, and idles at a few megabytes of RAM with
-no measurable CPU. The desktop window, when open, costs about 10 MB.
+no measurable CPU. The desktop window adds a webview's worth of memory on
+top of the engine it hosts.
 
 If it ever does get in your way, that is a bug worth reporting — the whole point of
 the resource governor is that you should not notice this software exists.
@@ -115,8 +116,9 @@ name you control in front of the server from the start and this never comes up.
 
 ## Is it really free?
 
-Yes, MIT licensed, with no paid tier and nothing phoning home. You pay for the
-server you chose to rent.
+Yes, MIT licensed, with no paid tier and no telemetry. The only outbound
+calls are to your own server, plus GitHub when you install or explicitly
+check for updates. You pay for the server you chose to rent.
 
 ## How do I know it is actually working?
 

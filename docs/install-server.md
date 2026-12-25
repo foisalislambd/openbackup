@@ -20,8 +20,8 @@ credentials. Run it with `sudo` so those installs are allowed.
 
 Piping a script from the internet into a shell is a reasonable thing to be wary
 of. Read it first if you like:
-[`scripts/install-server.sh`](../scripts/install-server.sh) — it is about 150
-lines and does what the previous paragraph says.
+[`scripts/install-server.sh`](../scripts/install-server.sh) — it does what the
+previous paragraph says, and nothing else.
 
 Settings it accepts, all optional:
 
@@ -37,8 +37,13 @@ The default listen port is **18200**, chosen so it is less likely to collide wit
 other services already using `8080` on a VPS. Set `OPENBACKUP_PORT` to something
 else if you prefer.
 
-Re-running it upgrades in place: the Compose file is rewritten, `.env` (which
-holds your password) is left alone.
+Re-running it upgrades in place: the Compose file is rewritten and `.env`
+(which holds your password) is kept. If you pass a new
+`OPENBACKUP_PUBLIC_URL`, that one value is updated in `.env` — and with an
+`https://` URL the port is bound to localhost only and
+`OPENBACKUP_TRUST_PROXY` is enabled for the proxy in front. Without an
+https URL the server is directly exposed on the port and trust-proxy stays
+off, so clients cannot spoof their address past the login rate limit.
 
 ## By hand with Docker Compose
 
@@ -64,6 +69,7 @@ services:
     security_opt: [no-new-privileges:true]
     read_only: true
     tmpfs: [/tmp]
+    stop_grace_period: 35s
 
 volumes:
   openbackup-data:

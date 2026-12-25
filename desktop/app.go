@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -242,13 +243,16 @@ func (a *App) Disconnect() error {
 	if a.agent == nil {
 		return a.configError()
 	}
-	a.stopEmbeddedAgent()
-	_ = appsvc.DisableLoginAutostart()
 	ctx, cancel := context.WithTimeout(a.context(), 30*time.Second)
 	defer cancel()
+	// Wipe the enrolment first: if that fails the device is still connected,
+	// and stopping the engine or removing autostart beforehand would leave it
+	// connected but silently not backing up.
 	if err := a.agent.Disconnect(ctx); err != nil {
 		return err
 	}
+	a.stopEmbeddedAgent()
+	_ = appsvc.DisableLoginAutostart()
 	// Push a fresh overview immediately so the window flips to onboarding without
 	// waiting for the next poll tick.
 	overview := a.agent.Overview(ctx)
@@ -357,6 +361,12 @@ func (a *App) BackupNow() error {
 func (a *App) Pause(minutes int) error {
 	if a.agent == nil {
 		return a.configError()
+	}
+	// 0 means "until resumed". Anything else is bounded to a week: the value
+	// crosses the renderer bridge, and an unbounded one would overflow the
+	// duration conversion or pause backups effectively forever by accident.
+	if minutes < 0 || minutes > 7*24*60 {
+		return errors.New("pause must be between 0 and 10080 minutes")
 	}
 	return a.agent.Pause(a.context(), time.Duration(minutes)*time.Minute)
 }
@@ -476,6 +486,14 @@ func (a *App) StartRestore(req control.RestoreRequest) error {
 	}
 	if strings.TrimSpace(req.Target) == "" {
 		return errors.New("choose a folder to restore into")
+	}
+	// A UNC target would write the restore onto a network share (and make
+	// Windows authenticate to that host); the picker offers local folders.
+	if strings.HasPrefix(req.Target, `\\`) || strings.HasPrefix(req.Target, "//") {
+		return errors.New("choose a folder on this computer to restore into")
+	}
+	if req.DryRun {
+		return errors.New("the desktop app does not offer a dry-run restore")
 	}
 	// The bridge only offers the non-destructive policy. Overwrite/rename would
 	// let anything speaking to this window replace files in any directory it
@@ -612,7 +630,20 @@ func (a *App) EnableEncryption(recoveryCode string) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(a.context(), 30*time.Second)
 	defer cancel()
-	return a.agent.EnableEncryption(ctx, recoveryCode)
+	code, err := a.agent.EnableEncryption(ctx, recoveryCode)
+	if err != nil && code != "" && strings.Contains(err.Error(), "restart") {
+		// The running engine still holds the old (empty) key. It lives in
+		// this process, so restart it here instead of telling the user to
+		// restart a service they may not know exists — until then their
+		// next backup would still be unencrypted.
+		a.stopEmbeddedAgent()
+		if startErr := a.ensureBackingUp(); startErr != nil {
+			a.log.Warn("restart backups after enabling encryption", "error", startErr)
+			return code, err
+		}
+		return code, nil
+	}
+	return code, err
 }
 
 // OpenDashboard opens the server's web dashboard in the default browser, which is
@@ -624,6 +655,12 @@ func (a *App) OpenDashboard() error {
 	}
 	if status.ServerURL == "" {
 		return errors.New("this device is not connected to a server yet")
+	}
+	// The URL comes from the config file; only ever hand http(s) to the OS
+	// opener, never a custom protocol handler or file path.
+	parsed, err := neturl.Parse(status.ServerURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return errors.New("the configured server address is not a web address")
 	}
 	runtime.BrowserOpenURL(a.context(), status.ServerURL)
 	return nil

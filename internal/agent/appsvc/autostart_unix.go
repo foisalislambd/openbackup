@@ -54,7 +54,7 @@ func removeXDGAutostart() error {
 }
 
 func xdgAutostartDir() (string, error) {
-	if config := os.Getenv("XDG_CONFIG_HOME"); config != "" {
+	if config := os.Getenv("XDG_CONFIG_HOME"); config != "" && filepath.IsAbs(config) {
 		return filepath.Join(config, "autostart"), nil
 	}
 	home, err := os.UserHomeDir()
@@ -150,13 +150,18 @@ func quoteDesktopExec(exe string, args ...string) string {
 }
 
 func shellQuote(s string) string {
+	// Desktop Entry Exec quoting: inside double quotes, " ` $ and \ are
+	// backslash-escaped, and a literal % must be doubled or it is read as a
+	// field code.
+	s = strings.ReplaceAll(s, "%", "%%")
 	if s == "" {
 		return `""`
 	}
 	if !strings.ContainsAny(s, " \t\"'\\$`") {
 		return s
 	}
-	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "`", "\\`", "$", `\$`)
+	return `"` + r.Replace(s) + `"`
 }
 
 func xmlEscape(s string) string {

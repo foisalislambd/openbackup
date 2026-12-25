@@ -8,19 +8,16 @@ the volume is the only copy of your backups, so that part is on you.
 A backup server holding the only copy of your backups is still a single point of
 failure. Everything that matters is in one volume: `openbackup.db` and `blobs/`.
 
-The database is SQLite in WAL mode, so copy it with the tooling that understands
-that rather than `cp` while it runs:
-
-```bash
-docker compose exec openbackup sh -c 'sqlite3 /data/openbackup.db ".backup /data/backup.db"'
-```
-
-The image has no shell, so in practice the simple route is a short stop:
+The database is SQLite in WAL mode, and the image has no shell or sqlite3 to
+make a hot copy with, so the simple route is a short stop. The volume name
+depends on the Compose project (the directory name by default); ask Docker
+where it actually is rather than guessing:
 
 ```bash
 cd /opt/openbackup
 docker compose stop
-tar -C /var/lib/docker/volumes/openbackup_openbackup-data/_data -czf /backup/openbackup-$(date +%F).tar.gz .
+VOLUME_PATH=$(docker volume inspect -f '{{.Mountpoint}}' openbackup_openbackup-data)
+tar -C "$VOLUME_PATH" -czf /backup/openbackup-$(date +%F).tar.gz .
 docker compose start
 ```
 
@@ -43,8 +40,8 @@ Schema migrations run at startup and are logged. **Upgrade the server before the
 agents**: the protocol is additive within a major version, so an older agent keeps
 working against a newer server, but not necessarily the reverse.
 
-Agents upgrade by re-running the installer, which replaces the binary and restarts
-the service:
+Agents upgrade by re-running the installer, which checksum-verifies and
+replaces the binary and re-registers the service:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/foisalislambd/openbackup/main/scripts/install-agent.sh | sh

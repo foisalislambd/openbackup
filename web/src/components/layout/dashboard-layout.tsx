@@ -6,7 +6,9 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { api, type Bootstrap } from '@/lib/api'
 import { useLoader } from '@/lib/use-loader'
-import { ErrorNote } from '@/components/ui'
+import { Button, ErrorNote } from '@/components/ui'
+import { storageGet, storageSet } from '@/lib/storage'
+import { useToast } from '@/lib/toast-context'
 import { ShellSkeleton } from '@/components/skeleton'
 import { SidebarProvider, useSidebar } from '@/context/sidebar-context'
 import { SIDEBAR_WIDTH_COLLAPSED, SIDEBAR_WIDTH_EXPANDED } from '@/lib/sidebar'
@@ -22,7 +24,7 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
   const { data: state, error, loading, reload } = useLoader<Bootstrap>(() => api.bootstrap())
   const [dark, setDark] = useState(() => {
     if (typeof window === 'undefined') return false
-    const saved = localStorage.getItem(THEME_KEY)
+    const saved = storageGet(THEME_KEY)
     if (saved === 'dark') return true
     if (saved === 'light') return false
     return window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -30,13 +32,18 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
-    localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light')
+    storageSet(THEME_KEY, dark ? 'dark' : 'light')
   }, [dark])
 
-  if (error) {
+  if (error && !state) {
     return (
       <main className="mx-auto grid min-h-dvh max-w-md place-items-center p-6">
-        <ErrorNote>{error}</ErrorNote>
+        <div className="w-full space-y-3">
+          <ErrorNote>{error}</ErrorNote>
+          <Button variant="primary" className="w-full" onClick={reload}>
+            Try again
+          </Button>
+        </div>
       </main>
     )
   }
@@ -74,9 +81,23 @@ function DashboardChrome({
   const location = useLocation()
   const navigate = useNavigate()
   const { isExpanded, isDesktop, isMobileOpen, closeMobileSidebar } = useSidebar()
-  const [signOutError, setSignOutError] = useState('')
+  const [signingOut, setSigningOut] = useState(false)
+  const toast = useToast()
   const path = normalizePath(location.pathname)
-  const heading = pageMeta[path] ?? pageMeta['/']
+  const heading = pageMeta[path] ?? { title: 'Not found' }
+
+  useEffect(() => {
+    document.title = `${heading.title} · OpenBackup`
+  }, [heading.title])
+
+  useEffect(() => {
+    if (!isMobileOpen) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') closeMobileSidebar()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [isMobileOpen, closeMobileSidebar])
   const sidebarWidth = isDesktop ? (isExpanded ? SIDEBAR_WIDTH_EXPANDED : SIDEBAR_WIDTH_COLLAPSED) : 0
 
   return (
@@ -89,26 +110,28 @@ function DashboardChrome({
 
       <AppSidebar
         version={version}
+        signingOut={signingOut}
         onSignOut={() => {
+          if (signingOut) return
+          setSigningOut(true)
           // Only leave the dashboard once the session is really gone; a failed
           // request would otherwise bounce back into an authenticated shell.
           api.logout().then(
             () => {
-              setSignOutError('')
+              setSigningOut(false)
               navigate('/')
               onSignedOut()
             },
             (err: unknown) => {
-              setSignOutError(err instanceof Error ? err.message : String(err))
+              setSigningOut(false)
+              toast.push(
+                `Sign-out failed: ${err instanceof Error ? err.message : String(err)}`,
+                'bad',
+              )
             },
           )
         }}
       />
-      {signOutError && (
-        <div className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2">
-          <ErrorNote>Sign-out failed: {signOutError}</ErrorNote>
-        </div>
-      )}
 
       {isMobileOpen && (
         <button

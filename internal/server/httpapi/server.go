@@ -44,6 +44,17 @@ type Server struct {
 	usageCache map[string]cachedUsage
 
 	loginLimiter *attemptLimiter
+	// integrityLimiter bounds manual integrity runs: each reads and decodes
+	// a sample of blobs, so an authenticated user must not be able to spin
+	// it in a loop and starve real backups of disk and CPU.
+	integrityLimiter *attemptLimiter
+	// authSem bounds concurrent Argon2id work. Each hash/verify allocates
+	// 64 MiB; the per-address rate limiter does not stop a distributed
+	// flood from starting hundreds at once and exhausting memory.
+	authSem chan struct{}
+	// auditSem bounds concurrent snapshot-completion audits, which read and
+	// decode every referenced blob.
+	auditSem chan struct{}
 
 	// uploadBudget bounds the sum, across every device, of each upload's
 	// max(wire bytes, declared plaintext). It is not a process heap cap.
@@ -86,16 +97,19 @@ func New(opts Options) (*Server, error) {
 		budget = 64 << 20
 	}
 	return &Server{
-		cfg:          opts.Config,
-		db:           opts.DB,
-		blobs:        opts.Blobs,
-		log:          opts.Logger,
-		codec:        c,
-		webFS:        opts.WebFS,
-		commands:     make(map[string][]api.Command),
-		usageCache:   make(map[string]cachedUsage),
-		loginLimiter: newAttemptLimiter(10, 15*time.Minute),
-		uploadBudget: semaphore.NewWeighted(budget),
+		cfg:              opts.Config,
+		db:               opts.DB,
+		blobs:            opts.Blobs,
+		log:              opts.Logger,
+		codec:            c,
+		webFS:            opts.WebFS,
+		commands:         make(map[string][]api.Command),
+		usageCache:       make(map[string]cachedUsage),
+		loginLimiter:     newAttemptLimiter(10, 15*time.Minute),
+		integrityLimiter: newAttemptLimiter(3, 5*time.Minute),
+		authSem:          make(chan struct{}, 4),
+		auditSem:         make(chan struct{}, 2),
+		uploadBudget:     semaphore.NewWeighted(budget),
 	}, nil
 }
 
@@ -161,6 +175,16 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PUT /api/v1/ui/settings", s.userOnly(s.handleUpdateSettings))
 	mux.HandleFunc("GET /api/v1/ui/ignore-rules", s.handleIgnoreRules)
 
+	// Unknown API paths must answer JSON 404, not fall through to the SPA
+	// shell (which would return index.html with a 200 and confuse every
+	// API client probing a mistyped or newer endpoint).
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, api.CodeNotFound, "unknown endpoint")
+	})
+	mux.HandleFunc("/api", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, api.CodeNotFound, "unknown endpoint")
+	})
+
 	if s.webFS != nil {
 		mux.Handle("/", s.webFS)
 	} else {
@@ -169,9 +193,11 @@ func (s *Server) Handler() http.Handler {
 
 	var h http.Handler = mux
 	h = s.withBodyLimit(h)
+	h = s.withCSRFGuard(h)
 	h = s.withSecurityHeaders(h)
-	h = s.withLogging(h)
 	h = s.withRecovery(h)
+	// Logging outermost so a recovered panic is still logged with its 500.
+	h = s.withLogging(h)
 	return h
 }
 
@@ -200,6 +226,12 @@ func (s *Server) handleNoUI(w http.ResponseWriter, r *http.Request) {
 func treeQuery(r *http.Request) store.TreeQuery {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit < 0 {
+		limit = 0
+	}
+	if limit > 5000 {
+		limit = 5000
+	}
 	return store.TreeQuery{
 		Prefix:     q.Get("prefix"),
 		Cursor:     q.Get("cursor"),
@@ -209,13 +241,41 @@ func treeQuery(r *http.Request) store.TreeQuery {
 }
 
 // decodeJSON reads a JSON body with a size limit already applied by middleware.
+// Trailing data after the first JSON value is rejected: "{}garbage" and two
+// concatenated objects are malformed requests, not creative encodings.
 func decodeJSON(r *http.Request, out any) error {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(out); err != nil {
 		return err
 	}
+	if dec.More() {
+		return errors.New("httpapi: trailing data after JSON body")
+	}
 	return nil
+}
+
+// writeDecodeError maps a body-decode failure onto a status: an oversized
+// body is 413 (the client can fix it by sending less), anything else is a
+// plain 400. The decoder's own message is not reflected; it can quote the
+// request body back.
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeError(w, http.StatusRequestEntityTooLarge, "", "request body too large")
+		return
+	}
+	writeError(w, http.StatusBadRequest, "", "invalid request body")
+}
+
+// decodeJSONBody decodes into out, writing the error response itself.
+// It reports whether the handler may continue.
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, out any) bool {
+	if err := decodeJSON(r, out); err != nil {
+		writeDecodeError(w, err)
+		return false
+	}
+	return true
 }
 
 // writeJSON sends a JSON response.
@@ -237,17 +297,21 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, api.ErrorResponse{Error: message, Code: code})
 }
 
-// writeStoreError maps store errors onto HTTP status codes.
+// writeStoreError maps store errors onto HTTP status codes. Internal error
+// text is never reflected: store errors can carry SQL constraint details,
+// filesystem paths and digests that help nobody legitimate.
 func writeStoreError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrBlobNotFound):
 		writeError(w, http.StatusNotFound, api.CodeNotFound, "not found")
 	case errors.Is(err, store.ErrConflict):
-		writeError(w, http.StatusConflict, api.CodeConflict, err.Error())
+		writeError(w, http.StatusConflict, api.CodeConflict, "conflict")
 	case errors.Is(err, store.ErrInvalidPath):
-		writeError(w, http.StatusBadRequest, "", "invalid path")
+		writeError(w, http.StatusBadRequest, "invalid_path", "invalid path")
 	case errors.Is(err, context.Canceled):
 		// The client hung up; no response will be read anyway.
+	case errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusGatewayTimeout, "", "request timed out")
 	case errors.Is(err, store.ErrDiskFull), errors.Is(err, syscall.ENOSPC):
 		writeError(w, http.StatusInsufficientStorage, "", "not enough free disk space")
 	default:

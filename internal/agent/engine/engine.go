@@ -63,7 +63,15 @@ type Engine struct {
 	// changing a folder or a limit takes effect without restarting the service.
 	setMu sync.RWMutex
 	set   config.Settings
-	rules *ignore.Matcher
+	// rulesMu guards rules: Reload replaces the matcher while a backup or the
+	// watcher may be reading it.
+	rulesMu sync.RWMutex
+	rules   *ignore.Matcher
+	// lockFile holds the single-instance lock for the state directory.
+	lockFile *os.File
+	// policyCapApplied records that the upload cap came from server policy,
+	// so removing the policy can restore the local limit.
+	policyCapApplied bool
 
 	// staged holds index updates until the matching chunks have been flushed.
 	// Touches for unchanged files are in the same list so they are committed
@@ -182,8 +190,16 @@ func New(ctx context.Context, opts Options) (*Engine, error) {
 			return nil, err
 		}
 	}
+	// One engine per state directory: a CLI foreground backup racing the
+	// daemon would interleave index generations and snapshot parents.
+	lockFile, err := acquireInstanceLock(stateDir)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
 	idx, err := index.Open(ctx, filepath.Join(stateDir, "index.db"))
 	if err != nil {
+		releaseInstanceLock(lockFile)
 		c.Close()
 		return nil, err
 	}
@@ -198,24 +214,26 @@ func New(ctx context.Context, opts Options) (*Engine, error) {
 	})
 	if err != nil {
 		_ = idx.Close()
+		releaseInstanceLock(lockFile)
 		c.Close()
 		return nil, err
 	}
 
 	e := &Engine{
-		cfg:     cfg,
-		log:     log,
-		client:  client,
-		codec:   c,
-		idx:     idx,
-		gov:     governor.New(set.Limits),
-		bucket:  bucket,
-		up:      up,
-		trigger: make(chan trigger, 4),
-		events:  newEventBuffer(),
-		state:   api.StateIdle,
-		set:     set,
-		rules:   ignore.New(set.IgnoreConfig()),
+		cfg:      cfg,
+		log:      log,
+		client:   client,
+		codec:    c,
+		idx:      idx,
+		gov:      governor.New(set.Limits),
+		bucket:   bucket,
+		up:       up,
+		trigger:  make(chan trigger, 4),
+		events:   newEventBuffer(),
+		state:    api.StateIdle,
+		set:      set,
+		rules:    ignore.New(set.IgnoreConfig()),
+		lockFile: lockFile,
 	}
 	if set.Paused {
 		e.gov.Pause()
@@ -256,6 +274,20 @@ func (e *Engine) setConfig(c *config.Config) {
 func (e *Engine) Close() {
 	e.codec.Close()
 	_ = e.idx.Close()
+	releaseInstanceLock(e.lockFile)
+	e.lockFile = nil
+}
+
+func (e *Engine) getRules() *ignore.Matcher {
+	e.rulesMu.RLock()
+	defer e.rulesMu.RUnlock()
+	return e.rules
+}
+
+func (e *Engine) setRules(m *ignore.Matcher) {
+	e.rulesMu.Lock()
+	e.rules = m
+	e.rulesMu.Unlock()
 }
 
 // Status returns the current status.
@@ -297,7 +329,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		e.log.Warn("initial heartbeat failed; continuing offline", "error", err)
 	}
 
-	w, err := watcher.New(e.rules, set.Schedule.Debounce, e.log)
+	w, err := watcher.New(e.getRules(), set.Schedule.Debounce, e.log)
 	if err != nil {
 		e.log.Warn("real-time watching is unavailable; falling back to periodic scans", "error", err)
 	}
@@ -342,13 +374,22 @@ func (e *Engine) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			wg.Wait()
-			e.flushEvents(context.WithoutCancel(ctx))
+			flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			e.flushEvents(flushCtx)
+			cancel()
 			return nil
 
 		case t := <-e.trigger:
 			e.runBackup(ctx, t)
 
 		case <-fullScan.C:
+			if w != nil {
+				// A drive that was unplugged at startup has no watches;
+				// re-registering is idempotent for folders already watched.
+				if err := w.AddRoots(ctx, e.settings().EnabledRoots()); err != nil {
+					e.log.Warn("could not watch every folder", "error", err)
+				}
+			}
 			e.runBackup(ctx, trigger{full: true, reason: "scheduled full scan"})
 			fullScan.Reset(max(e.settings().Schedule.FullScanInterval, time.Minute))
 
@@ -371,9 +412,13 @@ func (e *Engine) RunOnce(ctx context.Context) error {
 	e.log.Info("running a single backup", "device", e.config().DeviceName)
 	// A long-lived embedder may call this repeatedly; each run must report only
 	// its own numbers.
+	e.backupMu.Lock()
+	defer e.backupMu.Unlock()
 	e.resetProgress()
 	err := e.backup(ctx, trigger{full: true, reason: "manual backup"})
-	e.flushEvents(context.WithoutCancel(ctx))
+	flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	e.flushEvents(flushCtx)
+	cancel()
 	if err != nil {
 		return err
 	}
@@ -389,8 +434,24 @@ func (e *Engine) RunOnce(ctx context.Context) error {
 func (e *Engine) Trigger(t trigger) {
 	select {
 	case e.trigger <- t:
+		return
 	default:
-		// A run is already queued; another would be redundant.
+	}
+	if !t.full {
+		return // a run is already queued; another delta would be redundant
+	}
+	// A full scan must not be dropped behind queued deltas: drain them and
+	// queue the full run, which covers everything they would have.
+	for {
+		select {
+		case <-e.trigger:
+		default:
+			select {
+			case e.trigger <- t:
+			default:
+			}
+			return
+		}
 	}
 }
 
@@ -400,6 +461,9 @@ func (e *Engine) BackupNow(reason string) { e.Trigger(trigger{full: true, reason
 
 // Pause stops backup work. A zero duration pauses until Resume.
 func (e *Engine) Pause(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
 	if d > 0 {
 		e.gov.PauseFor(d)
 		return
@@ -465,8 +529,13 @@ func (e *Engine) Reload(ctx context.Context) error {
 	next := fresh.Settings()
 	current := e.settings()
 
-	if next.Encryption.KeyID != current.Encryption.KeyID {
+	if next.Encryption.KeyID != current.Encryption.KeyID || next.Encryption.Enabled != current.Encryption.Enabled {
 		return errors.New("encryption settings changed; restart the OpenBackup service to apply them")
+	}
+	// The client still holds the old server and token; applying a new
+	// enrolment here would report one device while backing up as another.
+	if old := e.config(); fresh.ServerURL != old.ServerURL || fresh.DeviceToken != old.DeviceToken || fresh.DeviceID != old.DeviceID {
+		return errors.New("the server connection changed; restart the OpenBackup service to apply it")
 	}
 
 	// The server's policy outranks the file, so re-apply it on top of what was
@@ -476,6 +545,7 @@ func (e *Engine) Reload(ctx context.Context) error {
 	e.policyMu.RUnlock()
 	if policy.MaxUploadBytesPerSec > 0 {
 		next.Limits.UploadBytesPerSec = policy.MaxUploadBytesPerSec
+		e.policyCapApplied = true
 	}
 
 	e.setSettings(next)
@@ -483,7 +553,7 @@ func (e *Engine) Reload(ctx context.Context) error {
 	e.bucket.SetRate(next.Limits.UploadBytesPerSec)
 	e.gov.SetLimits(next.Limits)
 	e.applyRuntime(next)
-	e.rules = ignore.New(next.IgnoreConfig())
+	e.setRules(ignore.New(next.IgnoreConfig()))
 	if next.Paused {
 		e.gov.Pause()
 	} else if current.Paused {
@@ -499,7 +569,7 @@ func (e *Engine) Reload(ctx context.Context) error {
 	// interface waiting for a click to feel done, and the settings above are
 	// already live.
 	if w := e.watcher(); w != nil {
-		w.SetMatcher(e.rules)
+		w.SetMatcher(e.getRules())
 		go func() {
 			if err := w.SetRoots(context.WithoutCancel(ctx), next.EnabledRoots()); err != nil {
 				e.log.Warn("could not watch every folder after reload", "error", err)
@@ -634,9 +704,23 @@ func (e *Engine) backup(ctx context.Context, t trigger) error {
 	defer e.reclaim()
 	// One snapshot of the settings for the whole run: a folder added midway
 	// through would otherwise appear in the walk but not in the snapshot's roots.
+	// Staged state from an earlier failed run must never leak into this
+	// snapshot: its chunks may not have reached the server.
+	e.staged = nil
+	e.stagedEntries = nil
+	e.up.DiscardPending()
 	set := e.settings()
 	roots := set.EnabledRoots()
 	if len(roots) == 0 {
+		enabled := 0
+		for _, r := range set.Roots {
+			if r.Enabled {
+				enabled++
+			}
+		}
+		if enabled > 0 {
+			return errors.New("none of the configured folders are available right now (drive disconnected?)")
+		}
 		e.log.Warn("no folders are configured for backup")
 		return nil
 	}
@@ -652,6 +736,13 @@ func (e *Engine) backup(ctx context.Context, t trigger) error {
 	parentID, err := e.idx.Meta(ctx, index.MetaLastSnapshotID)
 	if err != nil {
 		return err
+	}
+	// The recorded parent may be an incomplete snapshot (crash between
+	// recording it and completing it) or belong to another device. A delta
+	// on either would be unrestorable, so verify before chaining onto it.
+	if parentID != "" && (len(t.paths) > 0 || !t.full) && !e.parentUsable(ctx, parentID) {
+		e.log.Warn("recorded parent snapshot is not a completed backup of this device; taking a full snapshot", "parent", parentID)
+		parentID = ""
 	}
 	chainLength := e.chainLength(ctx)
 
@@ -714,16 +805,43 @@ func (e *Engine) backup(ctx context.Context, t trigger) error {
 	} else {
 		err = e.backupFullTree(ctx, set, roots, kind, sender, &stats)
 	}
-	if err != nil {
-		// Best-effort mark so the dashboard does not keep a forever-running row.
+	fail := func(err error) error {
+		// Drop staged state: the next run must re-read these files rather
+		// than publish entries whose chunks may never have uploaded.
+		e.staged = nil
+		e.stagedEntries = nil
+		e.up.DiscardPending()
 		_ = e.client.CompleteSnapshot(ctx, snapshotID, api.CompleteSnapshotRequest{
 			CompletedAt: time.Now().UTC(),
 			Error:       err.Error(),
 		})
 		return err
 	}
+	if err != nil {
+		return fail(err)
+	}
 	if err := sender.flush(ctx); err != nil {
-		return err
+		return fail(err)
+	}
+
+	// Record the parent BEFORE completing: if the process dies in between,
+	// parentUsable rejects the incomplete snapshot next time and takes a
+	// full one. The reverse order could leave a completed snapshot that the
+	// index does not know is the parent, and the next delta (built from an
+	// index that already reflects it) would silently omit its changes.
+	next := 0
+	if kind == api.SnapshotDelta {
+		next = chainLength + 1
+	}
+	if err := e.idx.SetMeta(ctx, index.MetaLastSnapshotID, snapshotID); err != nil {
+		return fail(err)
+	}
+	if err := e.idx.SetMeta(ctx, index.MetaChainLength, strconv.Itoa(next)); err != nil {
+		return fail(err)
+	}
+	if err := e.idx.SetMeta(ctx, index.MetaLastSnapshotTime,
+		strconv.FormatInt(time.Now().Unix(), 10)); err != nil {
+		return fail(err)
 	}
 
 	e.setState(api.StateUploading, "finishing")
@@ -735,21 +853,6 @@ func (e *Engine) backup(ctx context.Context, t trigger) error {
 		UploadedBytes: e.up.Stats().BytesUploaded.Load(),
 		SkippedCount:  stats.skipped + stats.failedReads,
 	}); err != nil {
-		return err
-	}
-
-	if err := e.idx.SetMeta(ctx, index.MetaLastSnapshotID, snapshotID); err != nil {
-		return err
-	}
-	if err := e.idx.SetMeta(ctx, index.MetaLastSnapshotTime,
-		strconv.FormatInt(time.Now().Unix(), 10)); err != nil {
-		return err
-	}
-	next := 0
-	if kind == api.SnapshotDelta {
-		next = chainLength + 1
-	}
-	if err := e.idx.SetMeta(ctx, index.MetaChainLength, strconv.Itoa(next)); err != nil {
 		return err
 	}
 
@@ -771,6 +874,9 @@ type runStats struct {
 	skipped      int64
 	failedReads  int64
 	skippedBytes int64
+	// failedPaths are files that exist but could not be read this pass.
+	// Their previous backed-up version must be preserved, not deleted.
+	failedPaths []string
 }
 
 // backupFullTree walks every root.
@@ -785,20 +891,31 @@ func (e *Engine) backupFullTree(ctx context.Context, set config.Settings, roots 
 		e.log.Warn("could not reuse the previous snapshot's file list", "error", err)
 	}
 
-	scan := scanner.NewWithMatcher(e.rules)
-	scan.Emit = func(item scanner.Item) error {
-		return e.processItem(ctx, item, kind, generation, sender, stats)
-	}
-	result, err := scan.Walk(ctx, roots)
-	if err != nil {
-		return err
+	// One matcher per root: project and .openbackupignore state is keyed by
+	// root-relative path, so sharing one matcher across roots would let one
+	// root's rules leak into another root with the same relative layout.
+	var result scanner.Result
+	for _, root := range roots {
+		scan := scanner.New(set)
+		scan.Emit = func(item scanner.Item) error {
+			return e.processItem(ctx, item, kind, generation, sender, stats)
+		}
+		r, err := scan.Walk(ctx, []config.Root{root})
+		if err != nil {
+			return err
+		}
+		result.Dirs += r.Dirs
+		result.Skipped += r.Skipped
+		result.SkippedBytes += r.SkippedBytes
+		result.Samples = append(result.Samples, r.Samples...)
+		result.Errors = append(result.Errors, r.Errors...)
+		result.Inaccessible = append(result.Inaccessible, r.Inaccessible...)
+		result.Projects = append(result.Projects, r.Projects...)
 	}
 	stats.dirs += result.Dirs
 	stats.skipped = result.Skipped
 	stats.skippedBytes = result.SkippedBytes
 
-	// Report why data was left out, so "why is my backup smaller than my disk?"
-	// has an answer in the dashboard.
 	for _, sample := range result.Samples[:min(len(result.Samples), 20)] {
 		e.event("info", "Skipped "+sample.SnapPath, sample.SnapPath, sample.Reason)
 	}
@@ -813,32 +930,115 @@ func (e *Engine) backupFullTree(ctx context.Context, set config.Settings, roots 
 		return err
 	}
 
-	// Anything not seen during this walk has been deleted. Unchanged files were
-	// marked seen in flushPipeline, so they are not treated as deletions.
-	deleted, err := e.idx.Stale(ctx, generation, 20000)
-	if err != nil {
-		return err
-	}
-	for _, abs := range deleted {
-		snapPath, ok := e.snapPathFor(roots, abs)
-		if !ok {
-			// The file belonged to a root that is no longer configured; drop it
-			// from the index without recording a deletion, because the data in
-			// older snapshots should stay intact.
-			_ = e.idx.Delete(ctx, abs)
+	// Protected prefixes: places this walk could not see. Anything indexed
+	// under them is preserved, never treated as deleted — a disconnected
+	// drive, a paused folder or an unreadable directory must not erase the
+	// last good copy from the newest snapshot.
+	protected := append([]string{}, result.Inaccessible...)
+	protected = append(protected, stats.failedPaths...)
+	for _, r := range set.Roots {
+		if !r.Enabled {
+			protected = append(protected, r.Path)
 			continue
 		}
-		if err := sender.addDeletion(ctx, snapPath); err != nil {
-			return err
-		}
-		if err := e.idx.Delete(ctx, abs); err != nil {
-			return err
+		if st, err := os.Stat(r.Path); err != nil || !st.IsDir() {
+			protected = append(protected, r.Path)
 		}
 	}
-	if len(deleted) > 0 {
-		e.log.Info("recorded deletions", "count", len(deleted))
+	// If walk errors overflowed their bounds, the protected list may be
+	// incomplete; in that case record no deletions at all this pass.
+	scanUntrustworthy := len(result.Errors) >= 50 || len(result.Inaccessible) >= 10000
+
+	// Anything not seen during this walk has been deleted, unless protected.
+	// Loop in batches so more than one batch of deletions is fully recorded
+	// instead of leaving the snapshot claiming completeness without them.
+	totalDeleted := 0
+	for {
+		stale, err := e.idx.Stale(ctx, generation, 20000)
+		if err != nil {
+			return err
+		}
+		if len(stale) == 0 {
+			break
+		}
+		var touches []index.Change
+		var deletedAbs []string
+		for _, abs := range stale {
+			if scanUntrustworthy || underAnyPath(abs, protected) {
+				if err := e.preserveStale(ctx, set, kind, sender, stats, abs); err != nil {
+					return err
+				}
+				touches = append(touches, index.Change{Path: abs, Generation: generation})
+				continue
+			}
+			snapPath, ok := e.snapPathFor(roots, abs)
+			if !ok {
+				// The file belonged to a root that is no longer configured;
+				// drop it from the index without recording a deletion,
+				// because the data in older snapshots should stay intact.
+				_ = e.idx.Delete(ctx, abs)
+				continue
+			}
+			if err := sender.addDeletion(ctx, snapPath); err != nil {
+				return err
+			}
+			totalDeleted++
+			deletedAbs = append(deletedAbs, abs)
+		}
+		// Publish deletions before forgetting them locally.
+		if err := sender.flush(ctx); err != nil {
+			return err
+		}
+		for _, abs := range deletedAbs {
+			if err := e.idx.Delete(ctx, abs); err != nil {
+				return err
+			}
+		}
+		if err := e.idx.Apply(ctx, touches); err != nil {
+			return err
+		}
+		if len(stale) < 20000 {
+			break
+		}
+	}
+	if totalDeleted > 0 {
+		e.log.Info("recorded deletions", "count", totalDeleted)
 	}
 	return nil
+}
+
+// preserveStale keeps a previously backed-up file that this walk could not
+// see: it is touched so it is not deleted, and in a full snapshot its entry
+// is carried forward so the newest snapshot still contains it.
+func (e *Engine) preserveStale(ctx context.Context, set config.Settings, kind api.SnapshotKind,
+	sender *entrySender, stats *runStats, abs string) error {
+	state, ok := e.idx.Lookup(ctx, abs)
+	if kind == api.SnapshotFull && ok && (len(state.Chunks) > 0 || state.Size == 0) {
+		if snapPath, ok := e.snapPathFor(set.Roots, abs); ok {
+			if err := sender.add(ctx, api.Entry{
+				Path: snapPath, Type: api.EntryFile, Size: state.Size,
+				ModTime: state.ModTime, Mode: state.Mode,
+				Chunks: state.Chunks, Digest: state.Digest,
+			}); err != nil {
+				return err
+			}
+			stats.files++
+			stats.bytes += state.Size
+		}
+	}
+	return nil
+}
+
+// underAnyPath reports whether abs equals or sits under any of prefixes.
+func underAnyPath(abs string, prefixes []string) bool {
+	abs = filepath.Clean(abs)
+	for _, prefix := range prefixes {
+		prefix = filepath.Clean(prefix)
+		if abs == prefix || strings.HasPrefix(abs, prefix+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 // backupChanges handles a watcher-driven incremental run.
@@ -849,7 +1049,7 @@ func (e *Engine) backupChanges(ctx context.Context, set config.Settings, changes
 	if err != nil {
 		return err
 	}
-	rules := e.rules
+	rules := e.getRules()
 
 	for _, change := range changes {
 		if err := ctx.Err(); err != nil {
@@ -859,12 +1059,16 @@ func (e *Engine) backupChanges(ctx context.Context, set config.Settings, changes
 		if !ok {
 			continue
 		}
+		absRoot, _ := filepath.Abs(change.Root.Path)
+		if d := rules.SystemPathOutside(change.AbsPath, absRoot); d.Skip {
+			continue
+		}
 
+		// Stat first: a path reported removed may have been recreated since
+		// (rename-replace saves do exactly this), and recording a deletion
+		// for a file that exists now would erase it from the snapshot.
 		info, statErr := os.Lstat(change.AbsPath)
-		if change.Removed || (statErr != nil && errors.Is(statErr, os.ErrNotExist)) {
-			// Genuinely gone: record deletions for every indexed path under this
-			// tree, then forget them locally. A directory delete must name each
-			// child or the server's delta merge would keep the old files forever.
+		if statErr != nil && errors.Is(statErr, os.ErrNotExist) {
 			indexed, listErr := e.idx.PathsUnder(ctx, change.AbsPath)
 			if listErr != nil {
 				return listErr
@@ -881,33 +1085,74 @@ func (e *Engine) backupChanges(ctx context.Context, set config.Settings, changes
 					return err
 				}
 			}
+			// Flush deletions before forgetting them locally: a crash in
+			// between would otherwise lose the deletion forever.
+			if err := sender.flush(ctx); err != nil {
+				return err
+			}
 			if err := e.idx.DeleteTree(ctx, change.AbsPath); err != nil {
 				return err
 			}
 			continue
 		}
 		if statErr != nil {
-			// The Lstat failed but the file was not reported as missing — a
-			// sharing violation, a permission hiccup, a path too long. Treating
-			// that as a deletion would lose data, so skip it and let the next
-			// scan see the settled state instead.
 			e.log.Warn("could not stat a changed file; skipping until the next pass",
 				"path", change.AbsPath, "error", statErr)
 			continue
 		}
+
+		rel := change.AbsPath
+		if r, ok := relFrom(absRoot, change.AbsPath); ok {
+			rel = r
+		}
+
 		if info.IsDir() {
-			// A changed directory is covered by the events for its contents.
+			if rules.Match(rel, true).Skip {
+				continue
+			}
+			// A directory that appeared (moved in, extracted, created while
+			// the watcher was down) may contain files no event named. Scan
+			// the subtree; unchanged files are cheap index hits.
+			sub := scanner.New(set)
+			sub.Emit = func(item scanner.Item) error {
+				return e.processItem(ctx, item, api.SnapshotDelta, generation, sender, stats)
+			}
+			if _, err := sub.Walk(ctx, []config.Root{{Name: snapPath, Path: change.AbsPath, Enabled: true}}); err != nil {
+				return err
+			}
+			// The directory entry itself.
+			if err := e.processItem(ctx, scanner.Item{
+				AbsPath: change.AbsPath, SnapPath: snapPath, Type: api.EntryDir,
+				ModTime: info.ModTime().UTC(), Mode: uint32(info.Mode().Perm()),
+			}, api.SnapshotDelta, generation, sender, stats); err != nil {
+				return err
+			}
 			continue
 		}
 
-		rel := change.AbsPath
-		if absRoot, err := filepath.Abs(change.Root.Path); err == nil {
-			if r, ok := relFrom(absRoot, change.AbsPath); ok {
-				rel = r
-			}
+		isSymlink := info.Mode()&os.ModeSymlink != 0
+		skip := false
+		if isSymlink {
+			skip = rules.Match(rel, false).Skip
+		} else if info.Mode().IsRegular() {
+			skip = rules.MatchFile(rel, info.Size()).Skip
+		} else {
+			continue
 		}
-		if d := rules.MatchFile(rel, info.Size()); d.Skip {
+		if skip {
 			stats.skipped++
+			// Newly excluded (rule added, file grew past the size limit):
+			// remove it from the snapshot instead of leaving a stale copy
+			// the user believes is excluded.
+			if _, known := e.idx.Lookup(ctx, change.AbsPath); known {
+				if err := sender.addDeletion(ctx, snapPath); err != nil {
+					return err
+				}
+				if err := sender.flush(ctx); err != nil {
+					return err
+				}
+				_ = e.idx.Delete(ctx, change.AbsPath)
+			}
 			continue
 		}
 
@@ -916,19 +1161,18 @@ func (e *Engine) backupChanges(ctx context.Context, set config.Settings, changes
 			SnapPath: snapPath,
 			Type:     api.EntryFile,
 			Size:     info.Size(),
-			ModTime:  info.ModTime().UTC().Truncate(time.Second),
+			ModTime:  info.ModTime().UTC(),
 			Mode:     uint32(info.Mode().Perm()),
 			Inode:    scanner.FileIdent(info),
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if isSymlink {
 			target, err := os.Readlink(change.AbsPath)
 			if err != nil {
 				continue
 			}
 			item.Type = api.EntrySymlink
 			item.LinkTarget = target
-		} else if !info.Mode().IsRegular() {
-			continue
+			item.Size = 0
 		}
 		if err := e.processItem(ctx, item, api.SnapshotDelta, generation, sender, stats); err != nil {
 			return err
@@ -949,12 +1193,11 @@ func (e *Engine) processItem(ctx context.Context, item scanner.Item, kind api.Sn
 
 	switch item.Type {
 	case api.EntryDir:
-		if kind == api.SnapshotFull {
-			return sender.add(ctx, api.Entry{
-				Path: item.SnapPath, Type: api.EntryDir, ModTime: item.ModTime, Mode: item.Mode,
-			})
-		}
-		return nil
+		// Sent in deltas too, so a new or re-permissioned directory is
+		// recorded when it happens, not at the next full snapshot.
+		return sender.add(ctx, api.Entry{
+			Path: item.SnapPath, Type: api.EntryDir, ModTime: item.ModTime, Mode: item.Mode,
+		})
 
 	case api.EntrySymlink:
 		return sender.add(ctx, api.Entry{
@@ -964,9 +1207,27 @@ func (e *Engine) processItem(ctx context.Context, item scanner.Item, kind api.Sn
 	}
 
 	state, unchanged := e.idx.Unchanged(ctx, item.AbsPath, item.Size, item.ModTime, item.Inode)
+	if unchanged && state.Mode != item.Mode {
+		// chmod-only change: content is already stored, only metadata moves.
+		e.staged = append(e.staged, index.Change{
+			Put: true, Generation: generation,
+			State: index.FileState{
+				Path: item.AbsPath, Size: state.Size, ModTime: item.ModTime,
+				Digest: state.Digest, Chunks: state.Chunks, Mode: item.Mode, Inode: item.Inode,
+			},
+		})
+		e.stagedEntries = append(e.stagedEntries, api.Entry{
+			Path: item.SnapPath, Type: api.EntryFile, Size: state.Size, ModTime: item.ModTime,
+			Mode: item.Mode, Chunks: state.Chunks, Digest: state.Digest,
+		})
+		stats.files++
+		stats.bytes += item.Size
+		return e.maybeFlushStaged(ctx, sender)
+	}
 	if unchanged {
 		e.staged = append(e.staged, index.Change{
 			Path: item.AbsPath, Generation: generation, Inode: item.Inode,
+			ModTime: item.ModTime, Mode: item.Mode,
 		})
 		stats.files++
 		stats.bytes += item.Size
@@ -982,7 +1243,7 @@ func (e *Engine) processItem(ctx context.Context, item scanner.Item, kind api.Sn
 	e.setCurrentPath(item.SnapPath)
 	e.setState(api.StateUploading, "")
 
-	result, err := e.up.UploadFile(ctx, item.AbsPath, item.Size)
+	result, err := e.up.UploadFileExpected(ctx, item.AbsPath, item.Size, item.Inode, item.ModTime)
 	if err != nil {
 		if api.IsAuthError(err) || api.IsQuotaError(err) || api.IsEncryptionRequired(err) || errors.Is(err, context.Canceled) {
 			return err
@@ -992,6 +1253,7 @@ func (e *Engine) processItem(ctx context.Context, item scanner.Item, kind api.Sn
 		e.log.Warn("skipping a file that could not be read", "path", item.AbsPath, "error", err)
 		e.event("warn", "Could not read "+item.SnapPath, item.SnapPath, friendlyFileError(err))
 		stats.failedReads++
+		stats.failedPaths = append(stats.failedPaths, item.AbsPath)
 		return nil
 	}
 
@@ -1086,24 +1348,43 @@ func (e *Engine) snapPathFor(roots []config.Root, abs string) (string, bool) {
 	return "", false
 }
 
+// parentUsable reports whether id is a completed snapshot of this device.
+func (e *Engine) parentUsable(ctx context.Context, id string) bool {
+	snaps, err := e.client.ListSnapshots(ctx)
+	if err != nil {
+		// Cannot verify: chaining onto an unverified parent risks an
+		// unrestorable delta, but refusing every backup while the server is
+		// briefly unreachable is worse. The snapshot start will fail anyway
+		// if the server is down.
+		e.log.Warn("could not verify the parent snapshot", "error", err)
+		return true
+	}
+	deviceID := e.config().DeviceID
+	for _, snap := range snaps {
+		if snap.ID == id {
+			return snap.Status == api.SnapshotStatusComplete && snap.Error == "" &&
+				(deviceID == "" || snap.DeviceID == "" || snap.DeviceID == deviceID)
+		}
+	}
+	return false
+}
+
 // chainLength reads how many deltas have been chained since the last full
 // snapshot. Long chains make restores slower and a single lost snapshot more
 // damaging, so the engine periodically starts fresh.
 func (e *Engine) chainLength(ctx context.Context) int {
 	raw, err := e.idx.Meta(ctx, index.MetaChainLength)
 	if err != nil {
-		// A read failure returning 0 would silently extend the delta chain past
-		// its limit; say so instead of quietly degrading.
-		e.log.Warn("could not read the delta chain length", "error", err)
-		return 0
+		e.log.Warn("could not read the delta chain length; forcing a full snapshot", "error", err)
+		return 1 << 30
 	}
 	if raw == "" {
 		return 0
 	}
 	n, err := strconv.Atoi(raw)
-	if err != nil {
-		e.log.Warn("could not parse the delta chain length", "value", raw)
-		return 0
+	if err != nil || n < 0 {
+		e.log.Warn("could not parse the delta chain length; forcing a full snapshot", "value", raw)
+		return 1 << 30
 	}
 	return n
 }
@@ -1316,6 +1597,16 @@ func (e *Engine) applyPolicy(policy api.Policy) {
 		set.Limits.UploadBytesPerSec = policy.MaxUploadBytesPerSec
 		e.bucket.SetRate(policy.MaxUploadBytesPerSec)
 		e.gov.SetLimits(set.Limits)
+		e.policyCapApplied = true
+		changed = true
+	} else if policy.MaxUploadBytesPerSec == 0 && e.policyCapApplied {
+		// The administrator removed the cap: restore the local limit instead
+		// of keeping the policy value until restart.
+		e.policyCapApplied = false
+		local := e.config().Settings().Limits.UploadBytesPerSec
+		set.Limits.UploadBytesPerSec = local
+		e.bucket.SetRate(local)
+		e.gov.SetLimits(set.Limits)
 		changed = true
 	}
 	// Chunk sizes must match across devices or deduplication degrades, so the
@@ -1374,21 +1665,35 @@ func (e *Engine) handleCommand(ctx context.Context, cmd api.Command) {
 	case api.CommandResume:
 		e.Resume()
 	case api.CommandRescan:
-		// Forget the local cache so everything is re-read and re-verified. This
-		// is the repair path when the index and the server disagree.
+		// Forget the local cache so everything is re-read and re-verified.
+		// Never reset under a running backup: its staged generations would
+		// be wiped mid-flight.
+		if !e.backupMu.TryLock() {
+			e.log.Warn("rescan requested during a backup; it will run after")
+			go func() {
+				e.backupMu.Lock()
+				_ = e.idx.Reset(context.Background())
+				e.backupMu.Unlock()
+				e.BackupNow("full rescan requested")
+			}()
+			return
+		}
 		if err := e.idx.Reset(ctx); err != nil {
+			e.backupMu.Unlock()
 			e.log.Error("reset index", "error", err)
 			return
 		}
+		e.backupMu.Unlock()
 		e.BackupNow("full rescan requested")
 	case api.CommandReloadConf:
 		if err := e.Reload(ctx); err != nil {
 			e.log.Error("reload configuration", "error", err)
 		}
 	case api.CommandForget:
-		// The device was removed in the dashboard. Wipe the credentials so the
-		// agent stops trying and the user is prompted to reconnect.
+		// The device was removed in the dashboard. Wipe the credentials and
+		// pause immediately: the in-memory client still holds the old token.
 		e.log.Warn("this device was removed from the account; clearing local credentials")
+		e.gov.Pause()
 		if err := e.config().Update(func(c *config.Config) error {
 			c.DeviceToken = ""
 			c.DeviceID = ""
@@ -1529,7 +1834,7 @@ func relFrom(root, abs string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	if rel == "." || rel == ".." || len(rel) > 1 && rel[0] == '.' && rel[1] == '.' {
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", false
 	}
 	return filepath.ToSlash(rel), true

@@ -33,6 +33,7 @@ func (p *linuxProbe) Battery() BatteryState {
 		return BatteryState{Percent: -1}
 	}
 	state := BatteryState{Percent: -1, Charging: true}
+	discharging := false
 	for _, e := range entries {
 		dir := filepath.Join("/sys/class/power_supply", e.Name())
 		kind := strings.TrimSpace(readFile(filepath.Join(dir, "type")))
@@ -46,13 +47,16 @@ func (p *linuxProbe) Battery() BatteryState {
 			}
 			status := strings.TrimSpace(readFile(filepath.Join(dir, "status")))
 			if status == "Discharging" {
-				state.Charging = false
+				discharging = true
 			}
 		case "Mains", "USB":
 			if online := strings.TrimSpace(readFile(filepath.Join(dir, "online"))); online == "1" {
 				state.Charging = true
 			}
 		}
+	}
+	if discharging {
+		state.Charging = false
 	}
 	return state
 }

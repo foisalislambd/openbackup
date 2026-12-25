@@ -32,9 +32,15 @@ func (db *DB) RegisterChunks(ctx context.Context, userID string, rows []ChunkReg
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// ON CONFLICT refreshes created_at: a re-uploaded (deduplicated) chunk is
+	// in use by a backup happening now, so the GC grace period must restart.
+	// Without this, a chunk first stored a year ago and referenced by no
+	// snapshot could be collected in the window between upload and the entry
+	// batch that references it. Sizes are not overwritten: the blob already
+	// on disk is the old encoding, and its recorded size is the true one.
 	chunkStmt, err := tx.PrepareContext(ctx,
 		`INSERT INTO chunks (digest, stored_bytes, plain_bytes, encrypted, created_at) VALUES (?, ?, ?, ?, ?)
-		 ON CONFLICT(digest) DO NOTHING`)
+		 ON CONFLICT(digest) DO UPDATE SET created_at = excluded.created_at`)
 	if err != nil {
 		return err
 	}
@@ -50,6 +56,12 @@ func (db *DB) RegisterChunks(ctx context.Context, userID string, rows []ChunkReg
 		if err := hash.Validate(row.Digest); err != nil {
 			return err
 		}
+		if row.StoredBytes < 0 || row.PlainBytes < 0 {
+			return ErrConflict
+		}
+		if err := checkEncryptedVariant(ctx, tx, row.Digest, row.Encrypted); err != nil {
+			return err
+		}
 		if _, err := chunkStmt.ExecContext(ctx, row.Digest, row.StoredBytes, row.PlainBytes, boolToInt(row.Encrypted), now); err != nil {
 			return err
 		}
@@ -60,22 +72,60 @@ func (db *DB) RegisterChunks(ctx context.Context, userID string, rows []ChunkReg
 	return tx.Commit()
 }
 
+// checkEncryptedVariant refuses to register a digest whose stored blob is the
+// other encryption variant. A digest names the plaintext, but a plaintext blob
+// and an encrypted blob for the same digest are different bytes and the store
+// keeps only one of them; silently accepting the second upload would produce
+// a snapshot that completes and then cannot be restored. Failing the upload
+// loudly is the only safe answer until blobs are keyed by variant.
+func checkEncryptedVariant(ctx context.Context, q interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}, digest string, encrypted bool) error {
+	var existing int
+	err := q.QueryRowContext(ctx, `SELECT encrypted FROM chunks WHERE digest = ?`, digest).Scan(&existing)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if (existing != 0) != encrypted {
+		return ErrConflict
+	}
+	return nil
+}
+
 // RegisterChunk records a stored blob for an account. It is idempotent,
-// matching the blob store, so a retried upload changes nothing.
+// matching the blob store, so a retried upload changes nothing. Both rows are
+// written in one transaction: a crash between them would leave a chunk the
+// account is told it does not have (or vice versa).
 func (db *DB) RegisterChunk(ctx context.Context, userID, digest string, storedBytes, plainBytes int64, encrypted bool) error {
 	if err := hash.Validate(digest); err != nil {
 		return err
 	}
-	if _, err := db.sql.ExecContext(ctx,
+	if storedBytes < 0 || plainBytes < 0 {
+		return ErrConflict
+	}
+	tx, err := db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := checkEncryptedVariant(ctx, tx, digest, encrypted); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO chunks (digest, stored_bytes, plain_bytes, encrypted, created_at) VALUES (?, ?, ?, ?, ?)
-		 ON CONFLICT(digest) DO NOTHING`,
+		 ON CONFLICT(digest) DO UPDATE SET created_at = excluded.created_at`,
 		digest, storedBytes, plainBytes, boolToInt(encrypted), nowMillis()); err != nil {
 		return err
 	}
-	_, err := db.sql.ExecContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO account_chunks (user_id, digest) VALUES (?, ?) ON CONFLICT DO NOTHING`,
-		userID, digest)
-	return err
+		userID, digest); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // MissingChunks returns the digests the account does not have yet, preserving
@@ -118,6 +168,7 @@ func (db *DB) MissingChunks(ctx context.Context, userID string, digests []string
 		if err != nil {
 			return nil, err
 		}
+		batchPresent := 0
 		for rows.Next() {
 			var d string
 			if err := rows.Scan(&d); err != nil {
@@ -125,12 +176,30 @@ func (db *DB) MissingChunks(ctx context.Context, userID string, digests []string
 				return nil, err
 			}
 			present[d] = struct{}{}
+			batchPresent++
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		rows.Close()
+		// Restart the GC grace period for chunks this account is about to rely
+		// on. The agent will not re-upload a chunk we just called present, and
+		// the entry batch referencing it may arrive hours later; without the
+		// touch, GC could delete an old unreferenced chunk in between and the
+		// backup would fail (or worse, complete against a missing blob).
+		// Referenced chunks need no touch, so they are not rewritten.
+		if batchPresent == 0 {
+			continue
+		}
+		if _, err := db.sql.ExecContext(ctx, `
+			UPDATE chunks SET created_at = ?
+			WHERE digest IN (`+placeholders+`)
+			  AND EXISTS (SELECT 1 FROM account_chunks ac WHERE ac.user_id = ? AND ac.digest = chunks.digest)
+			  AND NOT EXISTS (SELECT 1 FROM snapshot_chunks sc WHERE sc.digest = chunks.digest)`,
+			append([]any{nowMillis()}, append(batchArgs(batch), userID)...)...); err != nil {
+			return nil, err
+		}
 	}
 
 	missing := make([]string, 0, len(digests)-len(present))
@@ -146,6 +215,14 @@ func (db *DB) MissingChunks(ctx context.Context, userID string, digests []string
 		missing = append(missing, d)
 	}
 	return missing, nil
+}
+
+func batchArgs(batch []string) []any {
+	args := make([]any, len(batch))
+	for i, d := range batch {
+		args[i] = d
+	}
+	return args
 }
 
 // AccountChunkKnown reports whether the account has the chunk: either it
@@ -215,12 +292,25 @@ func (db *DB) UnreferencedChunks(ctx context.Context, limit int) ([]ChunkInfo, e
 }
 
 // DeleteChunkRow removes chunk metadata after its blob has been deleted.
+// One transaction: a crash between the deletes would leave an account_chunks
+// row claiming a chunk whose blob and metadata are gone, and the agent would
+// be told not to re-upload it.
 func (db *DB) DeleteChunkRow(ctx context.Context, digest string) error {
-	if _, err := db.sql.ExecContext(ctx, `DELETE FROM chunks WHERE digest = ?`, digest); err != nil {
+	tx, err := db.sql.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	_, err := db.sql.ExecContext(ctx, `DELETE FROM account_chunks WHERE digest = ?`, digest)
-	return err
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		`DELETE FROM chunks WHERE digest = ?`,
+		`DELETE FROM account_chunks WHERE digest = ?`,
+		`DELETE FROM integrity_state WHERE digest = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, digest); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // DeleteChunkRows removes metadata for many digests in one transaction.
@@ -243,6 +333,11 @@ func (db *DB) DeleteChunkRows(ctx context.Context, digests []string) error {
 		return err
 	}
 	defer accountStmt.Close()
+	integrityStmt, err := tx.PrepareContext(ctx, `DELETE FROM integrity_state WHERE digest = ?`)
+	if err != nil {
+		return err
+	}
+	defer integrityStmt.Close()
 	for _, digest := range digests {
 		if _, err := chunkStmt.ExecContext(ctx, digest); err != nil {
 			return err
@@ -250,19 +345,89 @@ func (db *DB) DeleteChunkRows(ctx context.Context, digests []string) error {
 		if _, err := accountStmt.ExecContext(ctx, digest); err != nil {
 			return err
 		}
+		if _, err := integrityStmt.ExecContext(ctx, digest); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
 
-// IsChunkKnown reports whether a digest has a metadata row. Used by the
-// integrity checker to spot blobs on disk that the database forgot.
+// IsChunkKnown reports whether any metadata still refers to a digest: a chunk
+// row, a snapshot reference, or an account that uploaded it. The integrity
+// checker uses it to spot orphan blobs, and "orphan" must mean truly
+// unreferenced — a blob whose chunk row was lost but which a snapshot still
+// references is the only copy of that data and must never be deleted as an
+// orphan.
 func (db *DB) IsChunkKnown(ctx context.Context, digest string) (bool, error) {
-	var one int
-	err := db.sql.QueryRowContext(ctx, `SELECT 1 FROM chunks WHERE digest = ?`, digest).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+	var known int
+	err := db.sql.QueryRowContext(ctx, `SELECT CASE WHEN EXISTS (
+	     SELECT 1 FROM chunks WHERE digest = ?
+	 ) OR EXISTS (
+	     SELECT 1 FROM snapshot_chunks WHERE digest = ?
+	 ) OR EXISTS (
+	     SELECT 1 FROM account_chunks WHERE digest = ?
+	 ) THEN 1 ELSE 0 END`, digest, digest, digest).Scan(&known)
+	if err != nil {
+		return false, err
 	}
-	return err == nil, err
+	return known != 0, nil
+}
+
+// IterateChunks calls fn for every digest with a metadata row. fn must not
+// query this database: the single connection is held by the open cursor.
+func (db *DB) IterateChunks(ctx context.Context, fn func(digest string) error) error {
+	rows, err := db.sql.QueryContext(ctx, `SELECT digest FROM chunks`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var digest string
+		if err := rows.Scan(&digest); err != nil {
+			return err
+		}
+		if err := fn(digest); err != nil {
+			if errors.Is(err, ErrStopIteration) {
+				return nil
+			}
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// SnapshotsReferencingDigests lists snapshots that reference any of the given
+// digests, in batches that stay inside SQLite's variable limit.
+func (db *DB) SnapshotsReferencingDigests(ctx context.Context, digests []string) ([]string, error) {
+	seen := make(map[string]struct{})
+	var out []string
+	for start := 0; start < len(digests); start += sqliteMaxParams {
+		batch := digests[start:min(start+sqliteMaxParams, len(digests))]
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
+		rows, err := db.sql.QueryContext(ctx,
+			`SELECT DISTINCT snapshot_id FROM snapshot_chunks WHERE digest IN (`+placeholders+`)`,
+			batchArgs(batch)...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if _, dup := seen[id]; !dup {
+				seen[id] = struct{}{}
+				out = append(out, id)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
 }
 
 // ClaimUnreferencedChunk deletes the metadata row only when digest is still
@@ -298,6 +463,9 @@ func (db *DB) ClaimUnreferencedChunk(ctx context.Context, digest string, deleteB
 	if _, err := tx.ExecContext(ctx, `DELETE FROM account_chunks WHERE digest = ?`, digest); err != nil {
 		return false, err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM integrity_state WHERE digest = ?`, digest); err != nil {
+		return false, err
+	}
 	if deleteBlob != nil {
 		if err := deleteBlob(); err != nil {
 			return false, err
@@ -313,8 +481,70 @@ func (db *DB) ClaimUnreferencedChunk(ctx context.Context, digest string, deleteB
 	return true, nil
 }
 
+// ClaimUnreferencedChunks is ClaimUnreferencedChunk for a batch: every digest
+// is rechecked and claimed in one write transaction, then deleteBlobs is
+// called once with the digests that were actually claimed (so the blob store
+// can compact each pack once instead of once per deleted member). If
+// deleteBlobs fails, the whole batch rolls back and a later pass retries;
+// blobs already deleted by a partially-failed deleteBlobs belong to chunks
+// that were verified unreferenced, so no live data is lost.
+func (db *DB) ClaimUnreferencedChunks(ctx context.Context, digests []string, deleteBlobs func(claimed []string) error) ([]string, error) {
+	if len(digests) == 0 {
+		return nil, nil
+	}
+	tx, err := db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	cutoff := nowMillis() - gcGrace.Milliseconds()
+	var claimed []string
+	for _, digest := range digests {
+		res, err := tx.ExecContext(ctx, `
+			DELETE FROM chunks WHERE digest = ?
+			  AND NOT EXISTS (SELECT 1 FROM snapshot_chunks sc WHERE sc.digest = chunks.digest)
+			  AND NOT EXISTS (
+			    SELECT 1 FROM snapshots s
+			    WHERE s.status = 'running' AND chunks.created_at >= s.started_at - ?
+			  )
+			  AND created_at < ?`, digest, gcGrace.Milliseconds(), cutoff)
+		if err != nil {
+			return nil, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM account_chunks WHERE digest = ?`, digest); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM integrity_state WHERE digest = ?`, digest); err != nil {
+			return nil, err
+		}
+		claimed = append(claimed, digest)
+	}
+	if len(claimed) == 0 {
+		return nil, nil
+	}
+	if deleteBlobs != nil {
+		if err := deleteBlobs(claimed); err != nil {
+			return nil, err
+		}
+	}
+	crashWait("gc-before-commit")
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return claimed, nil
+}
+
 // IterateSnapshotChunks calls fn for every digest referenced by a snapshot.
-// fn returning errStopIteration ends the walk without an error.
+// fn returning ErrStopIteration ends the walk without an error. fn must not
+// query this database: the single connection is held by the open cursor, so a
+// nested query would block until the context expires.
 func (db *DB) IterateSnapshotChunks(ctx context.Context, snapshotID string, fn func(digest string) error) error {
 	rows, err := db.sql.QueryContext(ctx, `SELECT digest FROM snapshot_chunks WHERE snapshot_id = ?`, snapshotID)
 	if err != nil {

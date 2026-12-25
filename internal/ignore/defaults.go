@@ -148,7 +148,9 @@ func softSystemPrefixes(goos string) map[string]struct{} {
 			"/cores", "/Volumes",
 		}
 	default:
-		list = []string{"/tmp", "/var/tmp", "/run", "/mnt", "/media"}
+		// /opt and /srv hold installed software and service data, but a
+		// specific folder under them is a legitimate explicit choice.
+		list = []string{"/tmp", "/var/tmp", "/run", "/mnt", "/media", "/opt", "/srv"}
 	}
 	out := make(map[string]struct{}, len(list))
 	for _, p := range list {
@@ -361,7 +363,9 @@ func ephemeralRules() []Rule {
 	return anyDepth([]Rule{
 		{"*.sock", "unix socket"},
 		{"*.pid", "process id file"},
-		{"*.lock", "lock file"},
+		// Deliberately no "*.lock": yarn.lock, Gemfile.lock, poetry.lock and
+		// friends are lockfiles, and lockfiles are backed up — they are what
+		// makes a restored project's dependencies reproducible.
 		{".sync/", "sync client scratch data"},
 		{".dropbox.cache/", "Dropbox cache"},
 		{".dropbox/", "Dropbox client state"},
@@ -403,7 +407,9 @@ func SystemRootPaths() []Rule {
 	seen := make(map[string]struct{}, len(rules))
 	for _, r := range rules {
 		clean := normalizeAbs(r.Pattern)
-		if clean == "" {
+		if clean == "" || clean == "/" || (len(clean) == 2 && clean[1] == ':') {
+			// A root-valued entry (e.g. a hostile or broken %ProgramData%
+			// of "C:\\") would prefix-match the whole drive.
 			continue
 		}
 		if _, dup := seen[clean]; dup {

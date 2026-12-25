@@ -123,7 +123,9 @@ export interface RestoreRequest {
   snapshot: string
   path: string
   target: string
-  conflict: 'skip' | 'overwrite' | 'rename'
+  // The bridge only offers the non-destructive policy; the Go side rejects
+  // anything else, so the type says so too.
+  conflict: 'skip'
   dry_run: boolean
 }
 

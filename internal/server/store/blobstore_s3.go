@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -42,11 +43,17 @@ func NewS3Blobs(ctx context.Context, cfg S3Config) (*S3Blobs, error) {
 	if cfg.Endpoint == "" || cfg.Bucket == "" {
 		return nil, errors.New("store: S3 endpoint and bucket are required")
 	}
-	client, err := minio.New(cfg.Endpoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
-		Secure: cfg.UseSSL,
-		Region: cfg.Region,
-	})
+	if (cfg.AccessKey == "") != (cfg.SecretKey == "") {
+		return nil, errors.New("store: S3 access key and secret key must be set together")
+	}
+	opts := &minio.Options{Secure: cfg.UseSSL, Region: cfg.Region}
+	if cfg.AccessKey != "" {
+		opts.Creds = credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, "")
+	}
+	// With no static keys, minio falls back to its credential chain
+	// (environment, shared config, instance role), which is how S3 on AWS
+	// is normally deployed.
+	client, err := minio.New(cfg.Endpoint, opts)
 	if err != nil {
 		return nil, fmt.Errorf("store: connect to object storage: %w", err)
 	}
@@ -62,6 +69,9 @@ func NewS3Blobs(ctx context.Context, cfg S3Config) (*S3Blobs, error) {
 		}
 	}
 	cfg.Prefix = strings.Trim(cfg.Prefix, "/")
+	if strings.Contains(cfg.Prefix, "..") || strings.Contains(cfg.Prefix, "\\") {
+		return nil, errors.New("store: S3 prefix must be a plain key prefix")
+	}
 	return &S3Blobs{client: client, cfg: cfg}, nil
 }
 
@@ -121,9 +131,17 @@ func (b *S3Blobs) Get(ctx context.Context, digest string) ([]byte, error) {
 		return nil, err
 	}
 	defer rc.Close()
+	if size > maxBlobBytes {
+		return nil, fmt.Errorf("store: blob %s is %d bytes, over the %d byte limit: %w", digest, size, maxBlobBytes, ErrBlobCorrupt)
+	}
 	buf := bytes.NewBuffer(make([]byte, 0, max(size, 0)))
-	if _, err := io.Copy(buf, rc); err != nil {
+	// LimitReader as well as the size check: a lying or racing object must
+	// not be able to grow the buffer without bound.
+	if _, err := io.Copy(buf, io.LimitReader(rc, maxBlobBytes+1)); err != nil {
 		return nil, err
+	}
+	if int64(buf.Len()) > maxBlobBytes {
+		return nil, fmt.Errorf("store: blob %s exceeds the %d byte limit: %w", digest, maxBlobBytes, ErrBlobCorrupt)
 	}
 	return buf.Bytes(), nil
 }
@@ -159,7 +177,7 @@ func (b *S3Blobs) Delete(ctx context.Context, digest string) error {
 }
 
 // Walk lists every stored object.
-func (b *S3Blobs) Walk(ctx context.Context, fn func(digest string, size int64) error) error {
+func (b *S3Blobs) Walk(ctx context.Context, fn func(digest string, size int64, modTime time.Time) error) error {
 	prefix := "blobs/"
 	if b.cfg.Prefix != "" {
 		prefix = b.cfg.Prefix + "/blobs/"
@@ -171,18 +189,34 @@ func (b *S3Blobs) Walk(ctx context.Context, fn func(digest string, size int64) e
 		if obj.Err != nil {
 			return obj.Err
 		}
-		name := obj.Key
-		if idx := strings.LastIndex(name, "/"); idx >= 0 {
-			name = name[idx+1:]
-		}
-		if hash.Validate(name) != nil {
+		// Only count objects in their own shard, matching key(): an object
+		// elsewhere in the bucket is not reachable by Get and must not make
+		// the integrity checker report a missing blob as present.
+		rel := strings.TrimPrefix(obj.Key, prefix)
+		parts := strings.Split(rel, "/")
+		if len(parts) != 3 {
 			continue
 		}
-		if err := fn(name, obj.Size); err != nil {
+		name := parts[2]
+		if hash.Validate(name) != nil || parts[0] != name[0:2] || parts[1] != name[2:4] {
+			continue
+		}
+		if err := fn(name, obj.Size, obj.LastModified); err != nil {
 			return err
 		}
 	}
 	return ctx.Err()
+}
+
+// DeleteMany removes many objects. S3 has no pack to compact, so this is a
+// loop, but it gives maintenance one code path for both backends.
+func (b *S3Blobs) DeleteMany(ctx context.Context, digests []string) error {
+	for _, digest := range digests {
+		if err := b.Delete(ctx, digest); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // translateS3Error maps a missing object onto the shared sentinel so callers do

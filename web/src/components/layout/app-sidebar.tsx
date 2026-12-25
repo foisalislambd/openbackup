@@ -10,9 +10,11 @@ import { shownVersion } from '@/lib/format'
 export function AppSidebar({
   version,
   onSignOut,
+  signingOut = false,
 }: {
   version: string
   onSignOut: () => void
+  signingOut?: boolean
 }) {
   const { pathname } = useLocation()
   const { isExpanded, isMobileOpen, isDesktop, toggleSidebar, closeMobileSidebar } = useSidebar()
@@ -44,6 +46,7 @@ export function AppSidebar({
           to="/"
           onClick={closeMobileSidebar}
           className={cn('flex min-w-0 flex-1 items-center gap-3 no-underline', !showLabels && 'justify-center')}
+          aria-label="OpenBackup home"
         >
           <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-brand-500 text-sm font-bold text-white shadow-theme-xs">
             O
@@ -51,7 +54,7 @@ export function AppSidebar({
           {showLabels && (
             <span className="flex min-w-0 items-baseline gap-1.5">
               <span className="truncate text-sm font-semibold text-gray-900 dark:text-white">OpenBackup</span>
-              <span className="shrink-0 text-[11px] font-medium text-gray-400 dark:text-gray-500">
+              <span className="shrink-0 text-[11px] font-medium text-gray-500">
                 {shownVersion(version)}
               </span>
             </span>
@@ -79,6 +82,7 @@ export function AppSidebar({
               to={item.href}
               onClick={closeMobileSidebar}
               title={!showLabels ? item.label : undefined}
+              aria-label={!showLabels ? item.label : undefined}
               aria-current={active ? 'page' : undefined}
               className={cn(
                 'group relative flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/30',
@@ -105,15 +109,17 @@ export function AppSidebar({
       <div className="shrink-0 space-y-1 border-t border-gray-200 p-3 dark:border-gray-800">
         <button
           type="button"
+          disabled={signingOut}
           onClick={onSignOut}
           className={cn(
             'flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-gray-600 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-white/8',
             !showLabels && 'justify-center',
           )}
           title={!showLabels ? 'Sign out' : undefined}
+          aria-label={!showLabels ? 'Sign out' : undefined}
         >
           <LogOut className="h-5 w-5 shrink-0" />
-          {showLabels && <span>Sign out</span>}
+          {showLabels && <span>{signingOut ? 'Signing out…' : 'Sign out'}</span>}
         </button>
 
         {isDesktop && (

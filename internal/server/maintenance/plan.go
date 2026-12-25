@@ -52,7 +52,13 @@ func planRetention(rows []store.RetentionRow, now time.Time) map[string]struct{}
 		// the window, and it still occupies its day/week/month slot.
 		policy := deviceRows[0]
 		gfs := policy.KeepDaily > 0 || policy.KeepWeekly > 0 || policy.KeepMonthly > 0
-		window := time.Duration(policy.RetentionDays) * 24 * time.Hour
+		// Cap the window before multiplying: an absurd stored value would
+		// overflow time.Duration, wrap negative, and expire everything.
+		retentionDays := policy.RetentionDays
+		if retentionDays > 36500 {
+			retentionDays = 36500
+		}
+		window := time.Duration(retentionDays) * 24 * time.Hour
 		seenDay := map[string]struct{}{}
 		seenWeek := map[string]struct{}{}
 		seenMonth := map[string]struct{}{}
@@ -60,17 +66,24 @@ func planRetention(rows []store.RetentionRow, now time.Time) map[string]struct{}
 
 		for i, row := range deviceRows {
 			forced := i == 0 || row.Pinned
-			if !forced && policy.RetentionDays > 0 && now.Sub(row.StartedAt) > window {
+			if !forced && retentionDays > 0 && now.Sub(row.StartedAt) > window {
 				continue
 			}
 			if !gfs {
-				if forced || policy.RetentionDays <= 0 || now.Sub(row.StartedAt) <= window {
+				if forced || retentionDays <= 0 || now.Sub(row.StartedAt) <= window {
 					markKept(row.ID)
 				}
 				continue
 			}
 			day, week, month := bucketKeys(row.StartedAt)
 			take := forced
+			if row.Pinned && i != 0 {
+				// A pinned snapshot is kept regardless; letting it also
+				// consume a daily/weekly/monthly slot would evict an
+				// in-window snapshot the policy meant to keep.
+				markKept(row.ID)
+				continue
+			}
 			if policy.KeepDaily > 0 {
 				if _, seen := seenDay[day]; !seen {
 					seenDay[day] = struct{}{}

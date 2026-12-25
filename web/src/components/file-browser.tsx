@@ -16,6 +16,8 @@ import { Badge, Button, Empty, ErrorNote } from '@/components/ui'
 import { BrowseSkeleton } from '@/components/skeleton'
 import { EntryIcon, LockBadge } from '@/components/file-icon'
 import { FilePreview } from '@/components/file-preview'
+import { storageGet, storageSet } from '@/lib/storage'
+import { useToast } from '@/lib/toast-context'
 
 const VIEW_KEY = 'openbackup-files-layout'
 
@@ -62,19 +64,22 @@ export function FileBrowser({
   const [dlError, setDlError] = useState<string>()
   const [query, setQuery] = useState('')
   const [remote, setRemote] = useState<{
+    snapshotId: string
     q: string
     entries: Entry[]
     loading: boolean
     error?: string
   }>()
   const [layout, setLayout] = useState<'grid' | 'list'>(() =>
-    typeof window !== 'undefined' && localStorage.getItem(VIEW_KEY) === 'list' ? 'list' : 'grid',
+    storageGet(VIEW_KEY) === 'list' ? 'list' : 'grid',
   )
   const [previewPath, setPreviewPath] = useState<string>()
   const more = useAction()
+  const [downloading, setDownloading] = useState<string>()
+  const toast = useToast()
 
   useEffect(() => {
-    localStorage.setItem(VIEW_KEY, layout)
+    storageSet(VIEW_KEY, layout)
   }, [layout])
 
   useEffect(() => {
@@ -82,13 +87,14 @@ export function FileBrowser({
     if (needle.length < 2) return
     let cancel = false
     const timer = window.setTimeout(() => {
-      setRemote({ q: needle, entries: [], loading: true })
+      setRemote({ snapshotId, q: needle, entries: [], loading: true })
       api.searchSnapshot(snapshotId, needle).then(
         (entries) => {
-          if (!cancel) setRemote({ q: needle, entries, loading: false })
+          if (!cancel) setRemote({ snapshotId, q: needle, entries, loading: false })
         },
         (err: unknown) => {
-          if (!cancel) setRemote({ q: needle, entries: [], loading: false, error: message(err, 'Search failed') })
+          if (!cancel)
+            setRemote({ snapshotId, q: needle, entries: [], loading: false, error: message(err, 'Search failed') })
         },
       )
     }, 250)
@@ -105,10 +111,12 @@ export function FileBrowser({
   const key = `${snapshotId}:${prefix}`
   const appended = extra?.key === key ? extra.entries : []
   const cursor = extra?.key === key ? extra.cursor : data.cursor
-  const entries = [...data.entries, ...appended]
+  const entries = [...data.entries, ...appended].filter(
+    (entry, index, all) => all.findIndex((e) => e.path === entry.path) === index,
+  )
   const needle = query.trim()
   const searching = needle.length >= 2
-  const remoteReady = searching && remote?.q === needle && !remote.loading
+  const remoteReady = searching && remote?.snapshotId === snapshotId && remote?.q === needle && !remote.loading
   const visible = searching
     ? remoteReady
       ? remote.entries
@@ -126,12 +134,17 @@ export function FileBrowser({
     .sort((a, b) => a.path.localeCompare(b.path))
   const previewEntry = files.find((f) => f.path === previewPath)
 
-  const download = async (fn: () => Promise<void>) => {
+  const download = async (label: string, fn: () => Promise<void>) => {
+    if (downloading) return
+    setDownloading(label)
     setDlError(undefined)
     try {
       await fn()
+      toast.push('Download started')
     } catch (err) {
       setDlError(message(err, 'Download failed'))
+    } finally {
+      setDownloading(undefined)
     }
   }
 
@@ -141,8 +154,11 @@ export function FileBrowser({
   }
 
   const openEntry = (entry: Entry) => {
-    if (entry.type === 'dir') onNavigate(entry.path)
-    else if (entry.type === 'file') setPreviewPath(entry.path)
+    if (entry.type === 'dir') {
+      setQuery('')
+      onNavigate(entry.path)
+    } else if (entry.type === 'file') setPreviewPath(entry.path)
+    else toast.push(`Link to ${entry.link_target || 'another file'} — links are not restored as files`)
   }
 
   return (
@@ -175,15 +191,28 @@ export function FileBrowser({
             {snapshot.uploaded_bytes > 0 ? ` · ${bytes(snapshot.uploaded_bytes)} new that run` : ''}
           </div>
         </div>
-        <Button onClick={() => void download(() => downloadSnapshotArchive(snapshotId, prefix))} disabled={locked}>
-          {locked ? 'ZIP locked' : `Download ${prefix ? baseName(prefix) : 'all'} ZIP`}
+        <Button
+          onClick={() => void download('zip', () => downloadSnapshotArchive(snapshotId, prefix))}
+          disabled={locked || !!downloading}
+        >
+          {locked
+            ? 'ZIP locked'
+            : downloading === 'zip'
+              ? 'Preparing ZIP…'
+              : `Download ${prefix ? baseName(prefix) : 'all'} ZIP`}
         </Button>
       </div>
 
       <nav className="flex flex-wrap items-center gap-1 text-sm" aria-label="Folder path">
         <Crumb onClick={onBackToDevices}>Computers</Crumb>
         <span className="text-gray-500">/</span>
-        {prefix ? <Crumb onClick={() => onNavigate('')}>{deviceName}</Crumb> : <span className="rounded-lg px-2 py-1 font-semibold">{deviceName}</span>}
+        {prefix ? (
+          <Crumb onClick={() => onNavigate('')}>{deviceName}</Crumb>
+        ) : (
+          <span aria-current="page" className="rounded-lg px-2 py-1 font-semibold">
+            {deviceName}
+          </span>
+        )}
         {prefix
           .split('/')
           .filter(Boolean)
@@ -194,7 +223,9 @@ export function FileBrowser({
               <span key={path} className="flex items-center gap-1">
                 <span className="text-gray-500">/</span>
                 {isLast ? (
-                  <span className="rounded-lg px-2 py-1 font-semibold">{segment}</span>
+                  <span aria-current="page" className="rounded-lg px-2 py-1 font-semibold">
+                    {segment}
+                  </span>
                 ) : (
                   <Crumb onClick={() => onNavigate(path)}>{segment}</Crumb>
                 )}
@@ -210,6 +241,8 @@ export function FileBrowser({
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="Search this backup"
+            aria-label="Search this backup"
+            type="search"
             className="h-10 w-full rounded-lg border border-gray-200 bg-white pr-3 pl-10 text-sm outline-none focus:border-brand-400 dark:border-gray-800 dark:bg-gray-900"
           />
         </label>
@@ -218,6 +251,7 @@ export function FileBrowser({
             type="button"
             className={`rounded-md p-2 ${layout === 'grid' ? 'bg-gray-100 dark:bg-white/10' : ''}`}
             aria-label="Grid view"
+            aria-pressed={layout === 'grid'}
             onClick={() => setLayout('grid')}
           >
             <LayoutGrid size={16} />
@@ -226,6 +260,7 @@ export function FileBrowser({
             type="button"
             className={`rounded-md p-2 ${layout === 'list' ? 'bg-gray-100 dark:bg-white/10' : ''}`}
             aria-label="List view"
+            aria-pressed={layout === 'list'}
             onClick={() => setLayout('list')}
           >
             <LayoutList size={16} />
@@ -235,9 +270,9 @@ export function FileBrowser({
 
       <div className={`grid gap-4 ${versionsPath ? 'xl:grid-cols-[1fr_20rem]' : ''}`}>
         <div className="admin-card overflow-hidden">
-          {searching && remote?.loading && remote.q === needle ? (
+          {searching && remote?.loading && remote.snapshotId === snapshotId && remote.q === needle ? (
             <Empty title="Searching this backup…" />
-          ) : remote?.error && searching ? (
+          ) : remote?.error && searching && remote.snapshotId === snapshotId && remote.q === needle ? (
             <div className="p-4">
               <ErrorNote>{remote.error}</ErrorNote>
             </div>
@@ -253,7 +288,7 @@ export function FileBrowser({
                 <span className="text-sm font-semibold">{prefix ? 'Parent folder' : 'All computers'}</span>
               </button>
               {folders.map((folder) => (
-                <button key={folder.path} type="button" className="file-tile" onClick={() => onNavigate(folder.path)}>
+                <button key={folder.path} type="button" className="file-tile" title={folder.path} onClick={() => { setQuery(''); onNavigate(folder.path) }}>
                   <EntryIcon path={folder.path} type="dir" locked={locked} large />
                   <span className="line-clamp-2 text-sm font-semibold">{baseName(folder.path)}</span>
                 </button>
@@ -262,6 +297,7 @@ export function FileBrowser({
                 <button
                   key={file.path}
                   type="button"
+                  title={file.path}
                   className={`file-tile ${versionsPath === file.path ? 'ring-2 ring-brand-400' : ''}`}
                   onClick={() => openEntry(file)}
                 >
@@ -288,12 +324,12 @@ export function FileBrowser({
               </li>
               {folders.map((folder) => (
                 <li key={folder.path}>
-                  <button type="button" className="file-row w-full text-left" onClick={() => onNavigate(folder.path)}>
+                  <button type="button" className="file-row w-full text-left" onClick={() => { setQuery(''); onNavigate(folder.path) }}>
                     <span className="flex min-w-0 items-center gap-3">
                       <EntryIcon path={folder.path} type="dir" locked={locked} />
                       <span className="truncate text-sm font-semibold">{baseName(folder.path)}</span>
                     </span>
-                    <span className="file-row-meta text-sm text-gray-500">Folder</span>
+                    <span className="file-row-meta file-row-meta-hide text-sm text-gray-500">Folder</span>
                     <span className="file-row-meta text-sm text-gray-500">—</span>
                     <span className="text-right text-sm text-gray-500">Open</span>
                   </button>
@@ -315,7 +351,7 @@ export function FileBrowser({
                         </span>
                       </span>
                     </button>
-                    <span className="file-row-meta text-sm text-gray-500">
+                    <span className="file-row-meta file-row-meta-hide text-sm text-gray-500">
                       {locked ? 'Locked' : file.type === 'symlink' ? 'Link' : kindLabel(fileKind(file.path, file.type))}
                     </span>
                     <span className="file-row-meta tabular text-sm text-gray-500">
@@ -326,10 +362,12 @@ export function FileBrowser({
                         <>
                           <Button onClick={() => onOpenVersions(file.path)}>Versions</Button>
                           <Button
-                            disabled={locked}
-                            onClick={() => void download(() => downloadSnapshotFile(snapshotId, file.path))}
+                            disabled={locked || !!downloading}
+                            onClick={() =>
+                              void download(file.path, () => downloadSnapshotFile(snapshotId, file.path))
+                            }
                           >
-                            {locked ? 'Locked' : 'Download'}
+                            {locked ? 'Locked' : downloading === file.path ? 'Downloading…' : 'Download'}
                           </Button>
                         </>
                       )}
@@ -338,6 +376,11 @@ export function FileBrowser({
                 </li>
               ))}
             </ul>
+          )}
+          {more.error && (
+            <div className="border-t border-gray-200 px-5 py-3 dark:border-gray-800">
+              <ErrorNote>{more.error}</ErrorNote>
+            </div>
           )}
           {cursor && !searching && (
             <div className="border-t border-gray-200 px-5 py-4 text-center dark:border-gray-800">
@@ -379,7 +422,7 @@ export function FileBrowser({
           size={previewEntry.size}
           locked={locked}
           onClose={() => setPreviewPath(undefined)}
-          onDownload={() => void download(() => downloadSnapshotFile(snapshotId, previewEntry.path))}
+          onDownload={() => void download(previewEntry.path, () => downloadSnapshotFile(snapshotId, previewEntry.path))}
           onVersions={() => {
             setPreviewPath(undefined)
             onOpenVersions(previewEntry.path)
@@ -417,6 +460,7 @@ function VersionPanel({
 }) {
   const navigate = useNavigate()
   const [dlError, setDlError] = useState<string>()
+  const [downloadingId, setDownloadingId] = useState<string>()
   const { data, error, loading } = useLoader<FileVersion[]>(
     () => api.fileVersions(path, deviceId || undefined),
     { deps: [path, deviceId] },
@@ -465,21 +509,26 @@ function VersionPanel({
                 </p>
                 <div className="mt-3 flex flex-wrap gap-2">
                   <Button
-                    disabled={locked}
+                    disabled={locked || !!downloadingId}
                     onClick={() => {
                       setDlError(undefined)
-                      void downloadSnapshotFile(version.snapshot.id, path).catch((err) =>
-                        setDlError(message(err, 'Download failed')),
-                      )
+                      setDownloadingId(version.snapshot.id)
+                      void downloadSnapshotFile(version.snapshot.id, path)
+                        .catch((err) => setDlError(message(err, 'Download failed')))
+                        .finally(() => setDownloadingId(undefined))
                     }}
                   >
-                    {locked ? 'Locked' : 'Download'}
+                    {locked
+                      ? 'Locked'
+                      : downloadingId === version.snapshot.id
+                        ? 'Downloading…'
+                        : 'Download'}
                   </Button>
                   <Button
                     variant="ghost"
                     onClick={() =>
                       navigate(
-                        `/files?id=${version.snapshot.id}&path=${encodeURIComponent(parentPath(path))}&file=${encodeURIComponent(path)}${deviceId ? `&device=${deviceId}` : ''}`,
+                        `/files?id=${encodeURIComponent(version.snapshot.id)}&path=${encodeURIComponent(parentPath(path))}&file=${encodeURIComponent(path)}${deviceId ? `&device=${encodeURIComponent(deviceId)}` : ''}`,
                       )
                     }
                   >

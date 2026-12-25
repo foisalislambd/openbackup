@@ -98,6 +98,11 @@ body {
   color: var(--color-gray-50);
 }
 
+:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--color-brand-500) 55%, transparent);
+  outline-offset: 1px;
+}
+
 .tabular {
   font-variant-numeric: tabular-nums;
 }
@@ -280,6 +285,9 @@ body {
 }
 
 .toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
   border-radius: 0.85rem;
   border: 1px solid var(--color-gray-200);
   background: white;
@@ -324,7 +332,7 @@ body {
     grid-template-columns: minmax(0, 1fr) 6.5rem auto;
   }
 
-  .file-row-meta:nth-of-type(2) {
+  .file-row-meta-hide {
     display: none !important;
   }
 }

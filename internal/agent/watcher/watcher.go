@@ -12,7 +12,7 @@ package watcher
 import (
 	"context"
 	"errors"
-	"io/fs"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -91,6 +91,28 @@ func New(matcher *ignore.Matcher, debounce time.Duration, log *slog.Logger) (*Wa
 		changes:  make(chan []Change, 8),
 		overflow: make(chan struct{}, 1),
 	}, nil
+}
+
+// signalOverflow asks the engine for a full scan.
+func (w *Watcher) signalOverflow() {
+	select {
+	case w.overflow <- struct{}{}:
+	default:
+	}
+}
+
+// forgetWatches drops watched entries at or under dir. fsnotify removes the
+// kernel watch when a directory is deleted; keeping the map entry would make
+// addDir believe a recreated directory is still watched when it is not, and
+// every later change inside it would be missed.
+func (w *Watcher) forgetWatches(dir string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for watched := range w.watched {
+		if watched == dir || strings.HasPrefix(watched, dir+string(filepath.Separator)) {
+			delete(w.watched, watched)
+		}
+	}
 }
 
 // Close stops watching.
@@ -230,6 +252,10 @@ func (w *Watcher) watchTree(ctx context.Context, matcher *ignore.Matcher, root c
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
+		if rel == "" {
+			w.log.Warn("cannot list a backup folder to watch it; periodic scans will cover it", "dir", dir, "error", err)
+			w.signalOverflow()
+		}
 		return nil
 	}
 	names := make([]string, len(entries))
@@ -273,6 +299,12 @@ func (w *Watcher) watchTree(ctx context.Context, matcher *ignore.Matcher, root c
 		}
 		w.mu.Lock()
 		w.pending[abs] = Change{AbsPath: abs, Root: root}
+		if len(w.pending) > 50000 {
+			w.pending = make(map[string]Change)
+			w.mu.Unlock()
+			w.signalOverflow()
+			return nil
+		}
 		w.mu.Unlock()
 	}
 	return nil
@@ -283,7 +315,15 @@ func readRulesFile(p string) ([]byte, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 256<<10 {
 		return nil, err
 	}
-	return os.ReadFile(p)
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		return nil, errors.New("ignore file is not a small regular file")
+	}
+	return io.ReadAll(io.LimitReader(f, 256<<10))
 }
 
 // refreshIgnoreFile re-reads one directory's .openbackupignore and drops
@@ -353,16 +393,17 @@ func (w *Watcher) addDir(abs string) error {
 		return nil
 	}
 	if full {
-		return fs.SkipDir
+		w.log.Warn("watch limit reached; some folders rely on periodic scans", "limit", maxWatchedDirs)
+		w.signalOverflow()
+		return nil
 	}
 
 	if err := w.fsw.Add(abs); err != nil {
-		// A directory that vanished between the walk and the registration is
-		// normal, not an error worth surfacing.
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		w.log.Debug("watch directory", "path", abs, "error", err)
+		w.log.Warn("could not watch a folder; periodic scans will cover it", "path", abs, "error", err)
+		w.signalOverflow()
 		return nil
 	}
 	w.mu.Lock()
@@ -457,11 +498,8 @@ func resetTimer(t *time.Timer, d time.Duration) *time.Timer {
 
 // handleEvent records an event, reporting whether it is worth a backup pass.
 func (w *Watcher) handleEvent(ctx context.Context, event fsnotify.Event) bool {
-	// Chmod alone changes no content; ignoring it avoids waking up for metadata
-	// churn from indexers and antivirus scanners.
-	if event.Op == fsnotify.Chmod {
-		return false
-	}
+	// Chmod is queued: permission changes are part of the backup, and the
+	// debounce absorbs metadata churn from indexers.
 
 	root, ok := w.rootFor(event.Name)
 	if !ok {
@@ -484,6 +522,15 @@ func (w *Watcher) handleEvent(ctx context.Context, event fsnotify.Event) bool {
 	// should still be live.
 	if filepath.Base(event.Name) == ignore.IgnoreFileName {
 		w.refreshIgnoreFile(matcher, absRoot, filepath.Dir(event.Name))
+		// Rules changed: files may have become included or excluded, which
+		// only a full scan can reconcile.
+		w.signalOverflow()
+	}
+	if isProjectMarker(filepath.Base(event.Name)) && (event.Has(fsnotify.Create) || event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename)) {
+		w.signalOverflow()
+	}
+	if event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename) {
+		w.forgetWatches(event.Name)
 	}
 
 	// A name rule can be decided before the stat. Directory-only patterns and
@@ -535,6 +582,21 @@ func (w *Watcher) handleEvent(ctx context.Context, event fsnotify.Event) bool {
 		return false
 	}
 	return true
+}
+
+var projectMarkers = map[string]bool{
+	"package.json": true, "go.mod": true, "Cargo.toml": true, "pom.xml": true,
+	"composer.json": true, "Gemfile": true, "pubspec.yaml": true,
+	"pyproject.toml": true, "requirements.txt": true, "build.gradle": true,
+	"CMakeLists.txt": true, "Makefile": true,
+}
+
+func isProjectMarker(name string) bool {
+	if projectMarkers[name] {
+		return true
+	}
+	return strings.HasSuffix(name, ".csproj") || strings.HasSuffix(name, ".xcodeproj") ||
+		strings.HasSuffix(name, ".sln")
 }
 
 // addNewTree registers watches for a newly created directory and queues its

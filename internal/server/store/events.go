@@ -29,12 +29,15 @@ func (db *DB) AddEvents(ctx context.Context, userID, deviceID string, events []a
 	}
 	defer stmt.Close()
 
+	now := time.Now().UTC()
 	for _, e := range events {
 		at := e.At
-		if at.IsZero() {
-			at = time.Now().UTC()
+		if at.IsZero() || at.After(now) {
+			// A future-dated event would sort above everything forever and
+			// never be pruned.
+			at = now
 		}
-		level := e.Level
+		level := truncate(e.Level, 16)
 		if level == "" {
 			level = "info"
 		}

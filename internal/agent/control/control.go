@@ -203,6 +203,7 @@ func (a *Agent) Overview(ctx context.Context) Overview {
 		case err != nil:
 			o.ServerError = err.Error()
 		default:
+			snapshots = a.ownSnapshots(snapshots)
 			o.SnapshotCount = len(snapshots)
 			if newest := newestComplete(snapshots); newest != nil {
 				at := newest.StartedAt
@@ -264,6 +265,19 @@ func (a *Agent) indexStats(ctx context.Context) (index.Stats, error) {
 	}
 	defer ix.Close()
 	return ix.Stats(ctx)
+}
+
+// ownSnapshots filters to this device: ListSnapshots is account-wide, and
+// another machine's fresh backup must not make this one look protected.
+func (a *Agent) ownSnapshots(snapshots []api.Snapshot) []api.Snapshot {
+	id := a.cfg.DeviceID
+	out := snapshots[:0]
+	for _, snap := range snapshots {
+		if id == "" || snap.DeviceID == "" || snap.DeviceID == id {
+			out = append(out, snap)
+		}
+	}
+	return out
 }
 
 func newestComplete(snapshots []api.Snapshot) *api.Snapshot {
@@ -498,16 +512,23 @@ func (a *Agent) Suggestions() []Folder {
 	roots := a.cfg.Settings().Roots
 	configured := make(map[string]bool, len(roots))
 	for _, r := range roots {
-		configured[strings.ToLower(r.Path)] = true
+		configured[pathKey(r.Path)] = true
 	}
 	var out []Folder
 	for _, d := range userdirs.Detect() {
-		if !d.Exists || configured[strings.ToLower(d.Path)] {
+		if !d.Exists || configured[pathKey(d.Path)] {
 			continue
 		}
 		out = append(out, Folder{Name: string(d.Kind), Label: d.Label, Path: d.Path, Detected: true, Exists: true})
 	}
 	return out
+}
+
+func pathKey(p string) string {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(filepath.Clean(p))
+	}
+	return filepath.Clean(p)
 }
 
 // AddFolder starts backing up a folder.
@@ -532,7 +553,7 @@ func (a *Agent) SetFolderEnabled(ctx context.Context, pathOrName string, enabled
 	err := a.cfg.Update(func(c *config.Config) error {
 		for i := range c.Roots {
 			r := &c.Roots[i]
-			if strings.EqualFold(r.Path, pathOrName) || strings.EqualFold(r.Name, pathOrName) {
+			if config.SamePath(r.Path, pathOrName) || strings.EqualFold(r.Name, pathOrName) {
 				r.Enabled = enabled
 				return nil
 			}
@@ -588,6 +609,9 @@ func (a *Agent) Activity(ctx context.Context, limit int) ([]api.Event, error) {
 // written to the configuration so it survives a restart. A timed pause only
 // lives in the running daemon — without one it cannot be honoured.
 func (a *Agent) Pause(ctx context.Context, d time.Duration) error {
+	if d < 0 {
+		return errors.New("the pause duration cannot be negative")
+	}
 	client, err := a.daemon()
 	if err == nil {
 		if err := client.Pause(ctx, d); err != nil {
@@ -655,6 +679,9 @@ func (a *Agent) Browse(ctx context.Context, snapshotRef, prefix, cursor string, 
 	snap, err := a.resolveSnapshot(ctx, client, snapshotRef)
 	if err != nil {
 		return nil, err
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 1000
 	}
 	entries, next, err := client.SnapshotEntries(ctx, snap.ID, api.EntryQuery{
 		Prefix: prefix, Cursor: cursor, Limit: limit, DirectOnly: true,
@@ -811,8 +838,8 @@ func (a *Agent) UpdateSettings(ctx context.Context, s Settings) (Settings, error
 	if s.MaxCPUPercent < 0 || s.MaxCPUPercent > 100 {
 		return a.Settings(), errors.New("the CPU limit must be between 0 and 100")
 	}
-	if s.FullScanMinutes < 0 {
-		return a.Settings(), errors.New("the scan interval cannot be negative")
+	if s.FullScanMinutes < 0 || s.FullScanMinutes > 60*24*30 {
+		return a.Settings(), errors.New("the scan interval must be between 0 and 30 days")
 	}
 
 	err := a.cfg.Update(func(c *config.Config) error {
@@ -861,7 +888,10 @@ func (a *Agent) EnableEncryption(ctx context.Context, recoveryCode string) (stri
 		return "", ErrNotConnected
 	}
 	snapshots, err := a.Snapshots(ctx)
-	if err == nil && len(snapshots) > 0 {
+	if err != nil {
+		return "", fmt.Errorf("could not check for existing backups before enabling encryption: %w", err)
+	}
+	if len(a.ownSnapshots(snapshots)) > 0 {
 		return "", errors.New("this device has already backed up unencrypted data; " +
 			"remove the device in the dashboard and connect it again with encryption turned on")
 	}
@@ -922,7 +952,12 @@ func (a *Agent) Diagnose(ctx context.Context) []Check {
 		})
 	}
 
-	if _, err := a.daemon(); err == nil {
+	daemonOK := false
+	if client, err := a.daemon(); err == nil {
+		var st engine.Status
+		daemonOK = client.Status(ctx, &st) == nil
+	}
+	if daemonOK {
 		checks = append(checks, Check{Name: "Background service", OK: true, Detail: "Running."})
 	} else {
 		checks = append(checks, Check{
@@ -951,12 +986,19 @@ func (a *Agent) Diagnose(ctx context.Context) []Check {
 		}
 		checks = append(checks, Check{Name: "Folders", OK: false,
 			Detail: "These folders no longer exist: " + strings.Join(names, ", ")})
+	} else if len(a.cfg.EnabledRoots()) == 0 {
+		checks = append(checks, Check{Name: "Folders", OK: false,
+			Detail: "No folders are enabled for backup."})
 	} else {
 		checks = append(checks, Check{Name: "Folders", OK: true,
 			Detail: fmt.Sprintf("%s configured.", plural(len(a.cfg.EnabledRoots()), "folder"))})
 	}
 
-	if snapshots, err := a.Snapshots(ctx); err == nil {
+	if snapshots, err := a.Snapshots(ctx); err != nil {
+		checks = append(checks, Check{Name: "Backups", OK: false,
+			Detail: "Could not list backups on the server: " + err.Error()})
+	} else {
+		snapshots = a.ownSnapshots(snapshots)
 		if newest := newestComplete(snapshots); newest != nil {
 			checks = append(checks, Check{Name: "Backups", OK: true,
 				Detail: fmt.Sprintf("%s on the server, most recent %s ago.",

@@ -4,8 +4,8 @@ package idgen
 import (
 	"crypto/rand"
 	"encoding/base32"
-	"encoding/binary"
-	"os"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -26,14 +26,11 @@ func New() string {
 	buf[4] = byte(ms >> 8)
 	buf[5] = byte(ms)
 	if _, err := rand.Read(buf[6:]); err != nil {
-		// crypto/rand cannot fail on any supported platform. If it somehow did,
-		// spread the wall clock and PID across the whole random half rather
-		// than emitting a partly predictable, zero-padded tail.
-		nano := uint64(time.Now().UnixNano())
-		pid := uint64(os.Getpid())
-		binary.BigEndian.PutUint64(buf[6:14], nano)
-		buf[14] = byte(pid >> 8)
-		buf[15] = byte(pid)
+		// crypto/rand cannot fail on any supported platform. If it somehow
+		// did, a predictable ID (clock + PID) is worse than a crash: these
+		// IDs name devices, snapshots and commands, and a guessable one
+		// undermines every check that treats possession as proof.
+		panic(fmt.Sprintf("idgen: crypto/rand failed: %v", err))
 	}
 	return encoding.EncodeToString(buf[:])
 }
@@ -49,6 +46,9 @@ func NewPrefixed(prefix string) string {
 func Secret(n int) (string, error) {
 	if n <= 0 {
 		n = 32
+	}
+	if n > 1024 {
+		return "", errors.New("idgen: secret size unreasonably large")
 	}
 	buf := make([]byte, n)
 	if _, err := rand.Read(buf); err != nil {
@@ -69,7 +69,10 @@ func JoinCode() (string, error) {
 	return raw[:4] + "-" + raw[4:8] + "-" + raw[8:12], nil
 }
 
-// NormalizeJoinCode strips the formatting a user may have typed.
+// NormalizeJoinCode strips the formatting a user may have typed and maps the
+// look-alike letters the alphabet excludes (O, I, L) to the digits they were
+// almost certainly meant to be, so reading a code aloud still works.
 func NormalizeJoinCode(code string) string {
-	return strings.ToUpper(strings.NewReplacer("-", "", " ", "", "\t", "").Replace(strings.TrimSpace(code)))
+	clean := strings.ToUpper(strings.NewReplacer("-", "", " ", "", "\t", "", "\n", "", "\r", "").Replace(strings.TrimSpace(code)))
+	return strings.NewReplacer("O", "0", "I", "1", "L", "1").Replace(clean)
 }

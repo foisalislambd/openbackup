@@ -2,8 +2,8 @@
 
 /** bytes renders a size the way a person would say it. */
 export function bytes(n?: number | null): string {
-  if (n === undefined || n === null) return '—'
-  if (n < 1024) return `${n} B`
+  if (n === undefined || n === null || !Number.isFinite(n) || n < 0) return '—'
+  if (n < 1024) return `${Math.round(n)} B`
   const units = ['KB', 'MB', 'GB', 'TB', 'PB']
   let value = n
   for (const unit of units) {
@@ -94,8 +94,8 @@ export function absolute(iso?: string | null): string {
 
 /** count renders a number with thousands separators. */
 export function count(n?: number | null): string {
-  if (n === undefined || n === null) return '—'
-  return n.toLocaleString()
+  if (n === undefined || n === null || !Number.isFinite(n)) return '—'
+  return Math.round(n).toLocaleString()
 }
 
 /** platformLabel turns a platform id into something readable. */
@@ -112,7 +112,7 @@ export function platformLabel(platform: string): string {
     case 'ios':
       return 'iOS'
     default:
-      return platform
+      return platform || 'Unknown device'
   }
 }
 

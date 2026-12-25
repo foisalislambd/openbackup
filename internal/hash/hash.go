@@ -28,22 +28,29 @@ func Sum(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Hasher incrementally hashes data.
+// Hasher incrementally hashes data. The zero value is usable.
 type Hasher struct{ h *blake3.Hasher }
 
 // NewHasher returns a reusable incremental hasher.
 func NewHasher() *Hasher { return &Hasher{h: blake3.New()} }
 
+func (h *Hasher) inner() *blake3.Hasher {
+	if h.h == nil {
+		h.h = blake3.New()
+	}
+	return h.h
+}
+
 // Write feeds data into the hasher.
-func (h *Hasher) Write(p []byte) (int, error) { return h.h.Write(p) }
+func (h *Hasher) Write(p []byte) (int, error) { return h.inner().Write(p) }
 
 // Reset clears the hasher so it can hash another buffer.
-func (h *Hasher) Reset() { h.h.Reset() }
+func (h *Hasher) Reset() { h.inner().Reset() }
 
 // Hex returns the current digest as hex without resetting.
 func (h *Hasher) Hex() string {
 	var out [Size]byte
-	h.h.Digest().Read(out[:])
+	h.inner().Digest().Read(out[:])
 	return hex.EncodeToString(out[:])
 }
 

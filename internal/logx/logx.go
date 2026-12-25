@@ -4,6 +4,7 @@
 package logx
 
 import (
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -35,6 +36,10 @@ func New(opts Options) *slog.Logger {
 		}
 		if w, err := newRotator(opts.File, opts.MaxFileBytes); err == nil {
 			writers = append(writers, w)
+		} else {
+			// Never fail silently: the operator asked for a log file and
+			// would otherwise debug a missing file for hours.
+			fmt.Fprintf(os.Stderr, "logx: cannot open log file %s: %v (logging to stderr only)\n", opts.File, err)
 		}
 	}
 
@@ -43,7 +48,7 @@ func New(opts Options) *slog.Logger {
 		out = io.MultiWriter(writers...)
 	}
 
-	handlerOpts := &slog.HandlerOptions{Level: parseLevel(opts.Level)}
+	handlerOpts := &slog.HandlerOptions{Level: parseLevel(opts.Level), ReplaceAttr: redactAttr}
 	var h slog.Handler
 	if opts.JSON {
 		h = slog.NewJSONHandler(out, handlerOpts)
@@ -81,6 +86,9 @@ func newRotator(path string, max int64) (*rotator, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
+	if max <= 0 {
+		max = 4 << 20
+	}
 	r := &rotator{path: path, max: max}
 	if err := r.open(); err != nil {
 		return nil, err
@@ -98,6 +106,10 @@ func (r *rotator) open() error {
 		_ = f.Close()
 		return err
 	}
+	// A pre-existing log file may have been created world-readable; logs can
+	// contain paths and account details, so tighten it. Best effort: some
+	// filesystems (Windows) do not honour Unix modes.
+	_ = f.Chmod(0o600)
 	r.f = f
 	r.size = st.Size()
 	return nil
@@ -107,18 +119,50 @@ func (r *rotator) Write(p []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.f == nil {
-		return len(p), nil
+		// A previous rotation failed to reopen; retry instead of dropping
+		// every later line for the life of the process.
+		if err := r.open(); err != nil {
+			return len(p), nil
+		}
 	}
-	if r.size+int64(len(p)) > r.max {
+	if r.size > 0 && r.size+int64(len(p)) > r.max {
 		_ = r.f.Close()
+		r.f = nil
 		_ = os.Remove(r.path + ".1")
 		_ = os.Rename(r.path, r.path+".1")
 		if err := r.open(); err != nil {
-			r.f = nil
 			return len(p), nil
 		}
 	}
 	n, err := r.f.Write(p)
 	r.size += int64(n)
 	return n, err
+}
+
+// redactAttr masks attribute values whose key names a secret. Callers are
+// expected not to log secrets at all; this is the safety net for the day one
+// does, because log files get attached to bug reports. Identifiers that are
+// public by design (key_id, device_id) are not masked.
+func redactAttr(groups []string, a slog.Attr) slog.Attr {
+	key := strings.ToLower(a.Key)
+	switch key {
+	case "key_id", "device_id", "user_id", "snapshot_id":
+		return a
+	}
+	for _, needle := range []string{
+		"password", "passwd", "token", "secret", "authorization",
+		"cookie", "recovery_code", "join_code", "join_token",
+		"api_key", "private_key", "device_token", "session",
+	} {
+		if strings.Contains(key, needle) {
+			return slog.String(a.Key, "[redacted]")
+		}
+	}
+	if a.Value.Kind() == slog.KindString {
+		v := a.Value.String()
+		if strings.HasPrefix(v, "Bearer ") {
+			return slog.String(a.Key, "Bearer [redacted]")
+		}
+	}
+	return a
 }

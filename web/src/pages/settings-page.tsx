@@ -31,21 +31,33 @@ type Data = {
 
 export default function SettingsPage() {
   const { data, error, loading, reload } = useLoader<Data>(async () => {
+    // Only settings + account are essential; a failing sessions/integrity
+    // endpoint must not lock the user out of password and policy changes.
     const [settings, me, rules, integrity, sessions] = await Promise.all([
       api.settings(),
       api.me(),
-      api.ignoreRules(),
-      api.integrity(),
-      api.sessions(),
+      api.ignoreRules().catch((): IgnoreRules => ({ categories: {}, project_markers: [] })),
+      api.integrity().catch((): IntegrityReport => ({ checked: 0, failed: 0 })),
+      api.sessions().catch((): DashboardSession[] => []),
     ])
     return { settings, me, rules, integrity, sessions }
   })
 
-  if (error) return <ErrorNote>{error}</ErrorNote>
+  if (error && !data) {
+    return (
+      <div className="space-y-3">
+        <ErrorNote>{error}</ErrorNote>
+        <Button variant="primary" onClick={reload}>
+          Try again
+        </Button>
+      </div>
+    )
+  }
   if (loading || !data) return <SettingsSkeleton />
 
   return (
     <div className="space-y-6">
+      {error && <ErrorNote>{error}</ErrorNote>}
       <Card title="Account">
         <div className="text-sm">
           <span className="text-gray-500">Signed in as </span>
@@ -56,9 +68,9 @@ export default function SettingsPage() {
         </div>
       </Card>
 
-      <PolicyCard initial={data.settings} />
+      <PolicyCard key={JSON.stringify(data.settings)} initial={data.settings} />
 
-      <IntegrityCard initial={data.integrity} onChanged={reload} />
+      <IntegrityCard key={data.integrity.finished_at ?? 'none'} initial={data.integrity} onChanged={reload} />
 
       <SessionsCard sessions={data.sessions} onChanged={reload} />
 
@@ -91,7 +103,6 @@ function PolicyCard({ initial }: { initial: Settings }) {
     )
   }
 
-  const gigabytes = (n: number) => (n > 0 ? String(Math.round(n / 1024 ** 3)) : '')
 
   return (
     <Card
@@ -112,7 +123,21 @@ function PolicyCard({ initial }: { initial: Settings }) {
             className={inputClass}
             value={settings.retention_days}
             disabled={state.busy}
-            onChange={(e) => save({ retention_days: Number(e.target.value) })}
+            onChange={(e) => {
+              const next = Number(e.target.value)
+              const current = settings.retention_days
+              const shortening = next !== 0 && (current === 0 || next < current)
+              if (
+                shortening &&
+                !confirm(
+                  'Keep backups for a shorter time?\n\nOlder backups may be removed. The latest backup per device is always kept.',
+                )
+              ) {
+                e.target.value = String(current)
+                return
+              }
+              save({ retention_days: next })
+            }}
           >
             {![7, 30, 90, 365, 0].includes(settings.retention_days) && (
               <option value={settings.retention_days}>{settings.retention_days} days</option>
@@ -135,6 +160,16 @@ function PolicyCard({ initial }: { initial: Settings }) {
             value={historyPreset(settings)}
             onChange={(e) => {
               const preset = e.target.value
+              if (
+                preset !== 'all' &&
+                historyPreset(settings) === 'all' &&
+                !confirm(
+                  'Thin out backup history?\n\nSome older backups may be removed, keeping the newest copy of each day, week, and month.',
+                )
+              ) {
+                e.target.value = historyPreset(settings)
+                return
+              }
               if (preset === 'all') save({ keep_daily: 0, keep_weekly: 0, keep_monthly: 0 })
               if (preset === 'balanced') save({ keep_daily: 14, keep_weekly: 8, keep_monthly: 12 })
               if (preset === 'custom') {
@@ -196,50 +231,31 @@ function PolicyCard({ initial }: { initial: Settings }) {
           </select>
         </Field>
 
-        <Field label="Storage limit" hint="Uploads stop at this limit. Empty = unlimited.">
-          <input
-            className={inputClass}
-            type="text"
-            inputMode="numeric"
-            defaultValue={gigabytes(settings.quota_bytes)}
-            placeholder="unlimited"
-            disabled={state.busy}
-            onBlur={(e) => {
-              const raw = e.target.value.trim()
-              const gb = raw === '' ? 0 : Number(raw)
-              if (Number.isNaN(gb) || gb < 0) return
-              save({ quota_bytes: Math.round(gb * 1024 ** 3) })
-            }}
-          />
-          <span className="mt-1 block text-xs text-gray-500">
-            GB. Now {settings.quota_bytes > 0 ? bytes(settings.quota_bytes) : 'unlimited'}.
-          </span>
-        </Field>
+        <DecimalField
+          label="Storage limit"
+          hint="Uploads stop at this limit. Empty = unlimited."
+          unit="GB"
+          valueBytes={settings.quota_bytes}
+          bytesPerUnit={1024 ** 3}
+          nowLabel={settings.quota_bytes > 0 ? bytes(settings.quota_bytes) : 'unlimited'}
+          disabled={!!state.busy}
+          onCommit={(quota_bytes) => save({ quota_bytes })}
+        />
 
-        <Field label="Maximum upload speed" hint="Cap for all devices (MB/s). Empty = unlimited.">
-          <input
-            className={inputClass}
-            type="text"
-            inputMode="numeric"
-            defaultValue={
-              settings.max_upload_bytes_per_sec > 0
-                ? String(Math.round(settings.max_upload_bytes_per_sec / 1024 / 1024))
-                : ''
-            }
-            placeholder="unlimited"
-            disabled={state.busy}
-            onBlur={(e) => {
-              const raw = e.target.value.trim()
-              const mb = raw === '' ? 0 : Number(raw)
-              if (Number.isNaN(mb) || mb < 0) return
-              save({ max_upload_bytes_per_sec: Math.round(mb * 1024 * 1024) })
-            }}
-          />
-          <span className="mt-1 block text-xs text-gray-500">
-            Now{' '}
-            {settings.max_upload_bytes_per_sec > 0 ? `${bytes(settings.max_upload_bytes_per_sec)}/s` : 'unlimited'}.
-          </span>
-        </Field>
+        <DecimalField
+          label="Maximum upload speed"
+          hint="Cap for all devices. Empty = unlimited."
+          unit="MB/s"
+          valueBytes={settings.max_upload_bytes_per_sec}
+          bytesPerUnit={1024 * 1024}
+          nowLabel={
+            settings.max_upload_bytes_per_sec > 0
+              ? `${bytes(settings.max_upload_bytes_per_sec)}/s`
+              : 'unlimited'
+          }
+          disabled={!!state.busy}
+          onCommit={(max_upload_bytes_per_sec) => save({ max_upload_bytes_per_sec })}
+        />
 
         <Field
           label="Require end-to-end encryption"
@@ -266,6 +282,80 @@ function historyPreset(settings: Settings): 'all' | 'balanced' | 'custom' {
   return 'custom'
 }
 
+/**
+ * DecimalField edits a byte quantity in GB or MB/s. The old version rounded
+ * to whole units for display, so a 500 MB quota showed as empty (unlimited)
+ * and a plain focus+blur silently removed it. It now shows decimals, only
+ * saves real changes, and says so when the value is not a number.
+ */
+function DecimalField({
+  label,
+  hint,
+  unit,
+  valueBytes,
+  bytesPerUnit,
+  nowLabel,
+  disabled,
+  onCommit,
+}: {
+  label: string
+  hint: string
+  unit: string
+  valueBytes: number
+  bytesPerUnit: number
+  nowLabel: string
+  disabled: boolean
+  onCommit: (bytesValue: number) => void
+}) {
+  const shown = valueBytes > 0 ? String(Math.round((valueBytes / bytesPerUnit) * 100) / 100) : ''
+  const [error, setError] = useState('')
+  return (
+    <Field label={label} hint={hint}>
+      <input
+        className={inputClass}
+        type="text"
+        inputMode="decimal"
+        defaultValue={shown}
+        key={shown}
+        placeholder="unlimited"
+        disabled={disabled}
+        aria-invalid={error ? true : undefined}
+        onBlur={(e) => {
+          const raw = e.target.value.trim()
+          if (raw === shown) {
+            setError('')
+            return
+          }
+          const amount = raw === '' ? 0 : Number(raw)
+          if (!Number.isFinite(amount) || amount < 0) {
+            setError(`Enter a number of ${unit}, or leave empty for unlimited.`)
+            e.target.value = shown
+            return
+          }
+          setError('')
+          onCommit(Math.round(amount * bytesPerUnit))
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') e.currentTarget.blur()
+          if (e.key === 'Escape') {
+            e.currentTarget.value = shown
+            setError('')
+            e.currentTarget.blur()
+          }
+        }}
+      />
+      <span className="mt-1 block text-xs text-gray-500">
+        {unit}. Now {nowLabel}.
+      </span>
+      {error && (
+        <span role="alert" className="mt-1 block text-xs text-error-600 dark:text-error-500">
+          {error}
+        </span>
+      )}
+    </Field>
+  )
+}
+
 function CountField({
   label,
   value,
@@ -277,6 +367,7 @@ function CountField({
   disabled: boolean
   onCommit: (value: number) => void
 }) {
+  const [error, setError] = useState('')
   return (
     <Field label={label} hint="0 turns this bucket off.">
       <input
@@ -286,12 +377,36 @@ function CountField({
         defaultValue={String(value)}
         key={value}
         disabled={disabled}
+        aria-invalid={error ? true : undefined}
         onBlur={(e) => {
-          const n = Number(e.target.value.trim())
-          if (Number.isNaN(n) || n < 0) return
-          onCommit(Math.round(n))
+          const raw = e.target.value.trim()
+          if (raw === String(value)) {
+            setError('')
+            return
+          }
+          const n = Number(raw)
+          if (raw === '' || !Number.isInteger(n) || n < 0 || n > 10000) {
+            setError('Enter a whole number from 0 to 10000.')
+            e.target.value = String(value)
+            return
+          }
+          setError('')
+          onCommit(n)
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') e.currentTarget.blur()
+          if (e.key === 'Escape') {
+            e.currentTarget.value = String(value)
+            setError('')
+            e.currentTarget.blur()
+          }
         }}
       />
+      {error && (
+        <span role="alert" className="mt-1 block text-xs text-error-600 dark:text-error-500">
+          {error}
+        </span>
+      )}
     </Field>
   )
 }
@@ -353,6 +468,7 @@ function IntegrityCard({ initial, onChanged }: { initial: IntegrityReport; onCha
 function SessionsCard({ sessions, onChanged }: { sessions: DashboardSession[]; onChanged: () => void }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
+  const toast = useToast()
 
   return (
     <Card title="Signed-in browsers">
@@ -361,11 +477,14 @@ function SessionsCard({ sessions, onChanged }: { sessions: DashboardSession[]; o
           <ErrorNote>{error}</ErrorNote>
         </div>
       )}
+      {sessions.length === 0 && <p className="text-sm text-gray-500">No sessions to show.</p>}
       <ul className="divide-y divide-gray-100 dark:divide-gray-800">
         {sessions.map((session) => (
           <li key={session.id} className="flex flex-col gap-2 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0">
-              <div className="truncate text-sm font-medium">{session.user_agent || 'Unknown browser'}</div>
+              <div className="truncate text-sm font-medium" title={session.user_agent || undefined}>
+                {session.user_agent || 'Unknown browser'}
+              </div>
               <div className="text-xs text-gray-500">
                 Signed in {absolute(session.created_at)}
                 {session.current ? ' · this browser' : ''}
@@ -376,13 +495,17 @@ function SessionsCard({ sessions, onChanged }: { sessions: DashboardSession[]; o
             ) : (
               <Button
                 variant="danger"
-                disabled={busy === session.id}
+                disabled={!!busy}
                 onClick={() => {
+                  if (!confirm('Sign that browser out? It will need the password to sign in again.')) {
+                    return
+                  }
                   setBusy(session.id)
                   setError('')
                   api.revokeSession(session.id).then(
                     () => {
                       setBusy('')
+                      toast.push('That browser was signed out')
                       onChanged()
                     },
                     (err: unknown) => {
@@ -405,19 +528,30 @@ function SessionsCard({ sessions, onChanged }: { sessions: DashboardSession[]; o
 function PasswordChange() {
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
+  const [confirmNext, setConfirmNext] = useState('')
   const [state, setState] = useState<{ busy?: boolean; ok?: boolean; message?: string }>({})
 
   return (
     <form
-      className="grid gap-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end"
+      className="grid gap-3 sm:grid-cols-2 sm:items-end"
       onSubmit={(event) => {
         event.preventDefault()
+        if (state.busy) return
+        if (next !== confirmNext) {
+          setState({ ok: false, message: 'The new passwords do not match' })
+          return
+        }
+        if (next === current) {
+          setState({ ok: false, message: 'The new password is the same as the current one' })
+          return
+        }
         setState({ busy: true })
         api.changePassword(current, next).then(
           () => {
             setState({ ok: true, message: 'Password changed' })
             setCurrent('')
             setNext('')
+            setConfirmNext('')
           },
           (err: unknown) => setState({ ok: false, message: message(err, 'Could not change the password') }),
         )
@@ -444,12 +578,26 @@ function PasswordChange() {
           required
         />
       </Field>
-      <Button type="submit" disabled={state.busy}>
-        {state.busy ? 'Saving…' : 'Change'}
-      </Button>
+      <Field label="Repeat new password">
+        <input
+          className={inputClass}
+          type="password"
+          autoComplete="new-password"
+          minLength={10}
+          value={confirmNext}
+          onChange={(e) => setConfirmNext(e.target.value)}
+          required
+        />
+      </Field>
+      <div>
+        <Button type="submit" disabled={state.busy} className="h-11">
+          {state.busy ? 'Saving…' : 'Change password'}
+        </Button>
+      </div>
       {state.message && (
         <p
-          className={`text-xs sm:col-span-3 ${state.ok ? 'text-success-600' : 'text-error-500'}`}
+          role={state.ok ? 'status' : 'alert'}
+          className={`text-xs sm:col-span-2 ${state.ok ? 'text-success-600 dark:text-success-500' : 'text-error-600 dark:text-error-500'}`}
         >
           {state.message}
         </p>
@@ -473,7 +621,7 @@ function IgnoreRulesCard({ rules }: { rules: IgnoreRules }) {
     <Card
       title="What is not backed up"
       action={
-        <Button variant="ghost" onClick={() => setOpen((v) => !v)}>
+        <Button variant="ghost" aria-pressed={open} onClick={() => setOpen((v) => !v)}>
           {open ? 'Hide details' : 'Show details'}
         </Button>
       }
@@ -489,8 +637,8 @@ function IgnoreRulesCard({ rules }: { rules: IgnoreRules }) {
                 {categoryTitles[category] ?? category}
               </h3>
               <ul className="mt-2 space-y-1">
-                {list.map((rule) => (
-                  <li key={rule.pattern} className="flex flex-wrap items-baseline gap-x-2 text-sm">
+                {list.map((rule, index) => (
+                  <li key={`${rule.pattern}-${index}`} className="flex flex-wrap items-baseline gap-x-2 text-sm">
                     <code className="rounded bg-gray-100 px-1.5 py-0.5 font-mono text-xs dark:bg-gray-800">
                       {rule.pattern}
                     </code>

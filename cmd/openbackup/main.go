@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -56,10 +57,13 @@ func run(args []string) error {
 		return cmdStatus(nil)
 	}
 
+	// Allow --config before the command as well as after it.
+	args, configPath = extractConfig(args)
+	if len(args) == 0 {
+		return cmdStatus(nil)
+	}
 	command := args[0]
 	rest := args[1:]
-	// Allow --config anywhere in the argument list.
-	rest, configPath = extractConfig(rest)
 
 	switch command {
 	case "connect":
@@ -157,6 +161,10 @@ func extractConfig(args []string) ([]string, string) {
 		case args[i] == "--config" && i+1 < len(args):
 			path = args[i+1]
 			i++
+		case args[i] == "--config":
+			// Missing value: leave it in place so the command's flag set
+			// reports it instead of silently using the default config.
+			out = append(out, args[i])
 		case strings.HasPrefix(args[i], "--config="):
 			path = strings.TrimPrefix(args[i], "--config=")
 		default:
@@ -226,6 +234,10 @@ func cmdConnect(args []string) error {
 	recoveryCode := result.RecoveryCode
 
 	fmt.Printf("Connected to %s as %q.\n\n", result.ServerURL, result.DeviceName)
+	if strings.HasPrefix(result.ServerURL, "http://") &&
+		!strings.Contains(result.ServerURL, "127.0.0.1") && !strings.Contains(result.ServerURL, "localhost") {
+		fmt.Println("Warning: this server address uses plain HTTP, so backups and your device token travel unencrypted. Use HTTPS outside a trusted network.")
+	}
 	printFolders(result.Folders)
 	if *encrypt && *recovery == "" {
 		fmt.Printf(`
@@ -335,9 +347,11 @@ func cmdStatus(args []string) error {
 	defer cancel()
 
 	// Local view: is the agent running, and what is it doing?
+	agentShown := false
 	if client, err := ipc.Dial(stateDir); err == nil {
 		var status engine.Status
 		if err := client.Status(ctx, &status); err == nil {
+			agentShown = true
 			fmt.Printf("Agent:      %s\n", describeStatus(status))
 			if status.CurrentPath != "" {
 				fmt.Printf("Working on: %s\n", status.CurrentPath)
@@ -346,7 +360,8 @@ func cmdStatus(args []string) error {
 				fmt.Printf("Last error: %s\n", status.LastError)
 			}
 		}
-	} else {
+	}
+	if !agentShown {
 		fmt.Println("Agent:      not running (start it with 'openbackup service install' or 'openbackup run')")
 	}
 
@@ -361,7 +376,12 @@ func cmdStatus(args []string) error {
 		return nil
 	}
 	var newest *api.Snapshot
+	own := 0
 	for i := range snapshots {
+		if cfg.DeviceID != "" && snapshots[i].DeviceID != "" && snapshots[i].DeviceID != cfg.DeviceID {
+			continue
+		}
+		own++
 		if snapshots[i].Status != api.SnapshotStatusComplete {
 			continue
 		}
@@ -377,7 +397,7 @@ func cmdStatus(args []string) error {
 		newest.StartedAt.Local().Format("2006-01-02 15:04"),
 		time.Since(newest.StartedAt).Round(time.Minute),
 		newest.FileCount, humanBytes(newest.TotalBytes))
-	fmt.Printf("Backups kept: %d\n", len(snapshots))
+	fmt.Printf("Backups kept: %d\n", own)
 	return nil
 }
 
@@ -401,15 +421,16 @@ func cmdBackup(args []string) error {
 	// Prefer the running agent: two processes backing up at once would fight
 	// over the local index.
 	if client, err := ipc.Dial(stateDir); err == nil {
-		if err := client.BackupNow(ctx); err != nil {
+		if err := client.BackupNow(ctx); err != nil && !errors.Is(err, ipc.ErrNotRunning) {
 			return err
+		} else if err == nil {
+			if !*wait {
+				fmt.Println("Backup requested. Watch it with 'openbackup status'.")
+				return nil
+			}
+			fmt.Println("Backup requested. Waiting for it to finish…")
+			return waitForBackupIdle(ctx, client)
 		}
-		if !*wait {
-			fmt.Println("Backup requested. Watch it with 'openbackup status'.")
-			return nil
-		}
-		fmt.Println("Backup requested. Waiting for it to finish…")
-		return waitForBackupIdle(ctx, client)
 	}
 
 	fmt.Println("The agent is not running, so this backup runs here in the foreground.")
@@ -432,6 +453,7 @@ func waitForBackupIdle(ctx context.Context, client *ipc.Client) error {
 	// pause is reported instead of silently waited out.
 	sawBusy := false
 	first := true
+	errorPolls := 0
 	for {
 		var status engine.Status
 		if err := client.Status(ctx, &status); err != nil {
@@ -443,6 +465,9 @@ func waitForBackupIdle(ctx context.Context, client *ipc.Client) error {
 			first = false
 		}
 		switch {
+		case status.State == api.StateError && !sawBusy && errorPolls < 5:
+			// May be the previous run's error while the new one is queued.
+			errorPolls++
 		case status.State == api.StateError:
 			return fmt.Errorf("backup failed: %s", strings.TrimSpace(status.Message))
 		case status.Paused:
@@ -472,6 +497,9 @@ func cmdPause(args []string) error {
 	duration := fs.Duration("for", 0, "pause for a period, for example 2h (default: until resumed)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *duration < 0 {
+		return errors.New("--for cannot be negative")
 	}
 	if _, err := requireEnrolled(); err != nil {
 		return err
@@ -511,6 +539,9 @@ func cmdSnapshots(args []string) error {
 	limit := fs.Int("limit", 20, "how many to show")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *limit <= 0 {
+		return errors.New("--limit must be positive")
 	}
 	cfg, err := requireEnrolled()
 	if err != nil {
@@ -655,6 +686,9 @@ func cmdRestore(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *overwrite && *keepBoth {
+		return errors.New("--overwrite and --keep-both cannot be used together")
+	}
 	cfg, err := requireEnrolled()
 	if err != nil {
 		return err
@@ -709,7 +743,7 @@ func cmdRestore(args []string) error {
 		Client:     client,
 		Codec:      c,
 		SnapshotID: snap.ID,
-		Prefix:     *pathFlag,
+		Prefix:     strings.Trim(strings.ReplaceAll(*pathFlag, `\`, "/"), "/"),
 		Target:     target,
 		Conflict:   conflict,
 		DryRun:     *dryRun,
@@ -730,6 +764,12 @@ func cmdRestore(args []string) error {
 
 	if *dryRun {
 		fmt.Printf("Would restore %d files (%s).\n", result.FilesRestored, humanBytes(result.BytesWritten))
+		if result.FailedCount > 0 {
+			for _, f := range result.Failed[:min(len(result.Failed), 20)] {
+				fmt.Println("  ", f)
+			}
+			return errors.New("some files could not be restored")
+		}
 		return nil
 	}
 	fmt.Printf("Restored %d files (%s) in %s.\n",
@@ -737,8 +777,8 @@ func cmdRestore(args []string) error {
 	if result.FilesSkipped > 0 {
 		fmt.Printf("Left %d existing files alone.\n", result.FilesSkipped)
 	}
-	if len(result.Failed) > 0 {
-		fmt.Printf("\n%d files could not be restored:\n", len(result.Failed))
+	if result.FailedCount > 0 {
+		fmt.Printf("\n%d files could not be restored:\n", result.FailedCount)
 		for _, f := range result.Failed[:min(len(result.Failed), 20)] {
 			fmt.Println("  ", f)
 		}
@@ -763,7 +803,7 @@ func cmdFolders(args []string) error {
 		if len(args) < 2 {
 			return errors.New("usage: openbackup folders add <path>")
 		}
-		if err := agent.AddFolder(ctx, args[1]); err != nil {
+		if err := agent.AddFolder(ctx, strings.Join(args[1:], " ")); err != nil {
 			return err
 		}
 		fmt.Printf("Added %s. It will be backed up from now on.\n", args[1])
@@ -773,7 +813,7 @@ func cmdFolders(args []string) error {
 		if len(args) < 2 {
 			return errors.New("usage: openbackup folders remove <path>")
 		}
-		if err := agent.RemoveFolder(ctx, args[1]); err != nil {
+		if err := agent.RemoveFolder(ctx, strings.Join(args[1:], " ")); err != nil {
 			return err
 		}
 		fmt.Printf("Stopped backing up %s. Existing backups are kept.\n", args[1])
@@ -783,7 +823,7 @@ func cmdFolders(args []string) error {
 		if len(args) < 2 {
 			return fmt.Errorf("usage: openbackup folders %s <path>", args[0])
 		}
-		if err := agent.SetFolderEnabled(ctx, args[1], args[0] == "on"); err != nil {
+		if err := agent.SetFolderEnabled(ctx, strings.Join(args[1:], " "), args[0] == "on"); err != nil {
 			return err
 		}
 		if args[0] == "on" {
@@ -982,7 +1022,9 @@ func cmdDoctor(args []string) error {
 		check("server reachable", err == nil, errText(err))
 
 		if err == nil {
-			_, hbErr := client.Heartbeat(ctx, api.HeartbeatRequest{State: api.StateIdle, AgentVersion: version.Version})
+			// Not a heartbeat: that would consume dashboard commands meant
+			// for the daemon and overwrite its reported state.
+			_, hbErr := client.ListSnapshots(ctx)
 			check("device credentials accepted", hbErr == nil, errText(hbErr))
 		}
 	}
@@ -998,7 +1040,12 @@ func cmdDoctor(args []string) error {
 		_, statErr := os.Stat(filepath.Join(stateDir, "index.db"))
 		check("local index", statErr == nil || os.IsNotExist(statErr),
 			map[bool]string{true: "not created yet (no backup has run)", false: stateDir}[os.IsNotExist(statErr)])
-		if _, err := ipc.Dial(stateDir); err == nil {
+		running := false
+		if client, err := ipc.Dial(stateDir); err == nil {
+			var st engine.Status
+			running = client.Status(ctx, &st) == nil
+		}
+		if running {
 			check("agent running", true, "")
 		} else {
 			check("agent running", false, "start it with 'openbackup service install'")
@@ -1103,24 +1150,24 @@ func parseBytes(s string) (int64, error) {
 		return 0, errors.New("a size is required, for example 5MB")
 	}
 	multiplier := int64(1)
-	switch {
-	case strings.HasSuffix(s, "TB"):
-		multiplier, s = 1<<40, strings.TrimSuffix(s, "TB")
-	case strings.HasSuffix(s, "T"):
-		multiplier, s = 1<<40, strings.TrimSuffix(s, "T")
-	case strings.HasSuffix(s, "GB"), strings.HasSuffix(s, "G"):
-		multiplier, s = 1<<30, strings.TrimRight(s, "GB")
-	case strings.HasSuffix(s, "MB"), strings.HasSuffix(s, "M"):
-		multiplier, s = 1<<20, strings.TrimRight(s, "MB")
-	case strings.HasSuffix(s, "KB"), strings.HasSuffix(s, "K"):
-		multiplier, s = 1<<10, strings.TrimRight(s, "KB")
-	case strings.HasSuffix(s, "B"):
-		s = strings.TrimSuffix(s, "B")
+	for _, suffix := range []struct {
+		name string
+		mult int64
+	}{{"TB", 1 << 40}, {"GB", 1 << 30}, {"MB", 1 << 20}, {"KB", 1 << 10},
+		{"T", 1 << 40}, {"G", 1 << 30}, {"M", 1 << 20}, {"K", 1 << 10}, {"B", 1}} {
+		if strings.HasSuffix(s, suffix.name) {
+			multiplier, s = suffix.mult, strings.TrimSuffix(s, suffix.name)
+			break
+		}
 	}
 	digits := strings.TrimSpace(s)
 	value, err := strconv.ParseFloat(digits, 64)
-	if err != nil || value < 0 || strings.ContainsAny(digits, "+-") {
+	if err != nil || value < 0 || math.IsNaN(value) || math.IsInf(value, 0) ||
+		strings.ContainsAny(digits, "+-eE") {
 		return 0, fmt.Errorf("cannot understand the size %q; try something like 5MB or 500KB", s)
+	}
+	if value > float64(math.MaxInt64)/float64(multiplier) {
+		return 0, fmt.Errorf("size %q is too large", s)
 	}
 	return int64(value * float64(multiplier)), nil
 }

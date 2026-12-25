@@ -18,6 +18,7 @@ export function Restore() {
   const [progress, setProgress] = useState<RestoreProgress | null>(null)
   const [tab, setTab] = useState<'files' | 'history'>('files')
   const [extra, setExtra] = useState<{ key: string; entries: Entry[]; cursor: string }>()
+  const [dismissedRestore, setDismissedRestore] = useState('')
   const more = useAction()
   const action = useAction()
   const { status } = useStatus()
@@ -84,9 +85,17 @@ export function Restore() {
 
   return (
     <div className="mx-auto flex max-w-3xl flex-col gap-5">
-      {progress && (progress.running || progress.finished) && (
-        <RestoreStatus progress={progress} onCancel={() => void api.cancelRestore()} />
-      )}
+      {progress &&
+        (progress.running ||
+          (progress.finished && dismissedRestore !== `${progress.target}:${progress.restored}:${progress.error ?? ''}`)) && (
+          <RestoreStatus
+            progress={progress}
+            onCancel={() => void api.cancelRestore().catch(() => {})}
+            onDismiss={() =>
+              setDismissedRestore(`${progress.target}:${progress.restored}:${progress.error ?? ''}`)
+            }
+          />
+        )}
 
       <div className="flex flex-wrap gap-2">
         <Button tone={tab === 'files' ? 'primary' : 'quiet'} onClick={() => setTab('files')}>
@@ -143,6 +152,7 @@ export function Restore() {
             }}
           >
             <input
+              aria-label="Search by file name"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               placeholder="Search by file name"
@@ -181,6 +191,7 @@ export function Restore() {
           {!results && (
             <div className="mb-3 flex flex-wrap items-center gap-1 text-sm">
               <button
+                type="button"
                 className="text-brand hover:underline"
                 onClick={() => openFolder('')}
               >
@@ -198,7 +209,11 @@ export function Restore() {
                       {last ? (
                         <span className="font-medium text-ink">{segment}</span>
                       ) : (
-                        <button className="text-brand hover:underline" onClick={() => openFolder(path)}>
+                        <button
+                          type="button"
+                          className="text-brand hover:underline"
+                          onClick={() => openFolder(path)}
+                        >
                           {segment}
                         </button>
                       )}
@@ -239,6 +254,7 @@ export function Restore() {
                   {entries.map((entry) => (
                     <div key={entry.path} className="flex items-center justify-between gap-4 py-2.5">
                       <button
+                        type="button"
                         className="flex min-w-0 items-center gap-2.5 text-left"
                         onClick={() => {
                           if (entry.type === 'dir') {
@@ -452,13 +468,23 @@ function VersionPanel({
 function RestoreStatus({
   progress,
   onCancel,
+  onDismiss,
 }: {
   progress: RestoreProgress
   onCancel: () => void
+  onDismiss: () => void
 }) {
   if (progress.error) {
     return (
-      <Notice tone="bad" title="The restore stopped">
+      <Notice
+        tone="bad"
+        title="The restore stopped"
+        action={
+          <Button tone="quiet" onClick={onDismiss}>
+            Dismiss
+          </Button>
+        }
+      >
         {progress.error}
       </Notice>
     )
@@ -468,6 +494,11 @@ function RestoreStatus({
       <Notice
         tone={progress.failed > 0 ? 'warn' : 'good'}
         title={`Restored ${count(progress.restored)} file${progress.restored === 1 ? '' : 's'} to ${progress.target}`}
+        action={
+          <Button tone="quiet" onClick={onDismiss}>
+            Dismiss
+          </Button>
+        }
       >
         {bytes(progress.bytes)} written
         {progress.skipped > 0 && `, ${count(progress.skipped)} skipped because a file already existed`}
@@ -486,7 +517,7 @@ function RestoreStatus({
         </Button>
       }
     >
-      <Progress value={percent ?? 0} />
+      <Progress value={percent ?? 0} label="Restore progress" />
       <p className="tabular mt-2 text-xs text-ink-muted">
         {count(progress.files)}
         {progress.of_files > 0 && ` of ${count(progress.of_files)}`} files · {bytes(progress.bytes)}

@@ -30,9 +30,12 @@ OPENBACKUP_SKIP_DESKTOP=1 curl -fsSL …/install-agent.sh | sh   # never
 ```
 
 Same pattern as the server installer: one script from this repo on GitHub. It
-prefers a published release binary; if none exists yet, it clones the repository
-and builds the agent (downloading a temporary Go toolchain if needed). Then it
-registers a background service and stops.
+prefers a published release binary and verifies it against the release's
+`SHA256SUMS` before installing; if none exists yet, it clones the repository
+and builds the agent (downloading a checksum-verified temporary Go toolchain
+if needed). Then it registers a background service and stops. With no
+terminal to ask on (CI, provisioning), it skips the desktop-app question
+unless `OPENBACKUP_DESKTOP=1` is set.
 
 Optional overrides: `OPENBACKUP_FORCE_BUILD=1`, `OPENBACKUP_REPO`, `OPENBACKUP_REF`
 (default `main`), `OPENBACKUP_GO_VERSION`, `OPENBACKUP_VERSION`,
@@ -57,9 +60,11 @@ Download **one** of these from the
 - `openbackup-desktop-windows-amd64-setup.exe` (recommended installer), or
 - `openbackup-desktop-windows-amd64.exe` (portable)
 
-That single app is the window **and** the background agent. Open it, connect with
-a dashboard code, then use **Start service** when asked — you do not install a
-separate `openbackup.exe`.
+That single app is the window **and** the background agent. Open it and connect
+with a dashboard code; backups start in the app and it registers itself to
+start at login — you do not install a separate `openbackup.exe`. The installer
+installs for all users, so Windows asks for administrator approval; the
+portable `.exe` does not.
 
 If you prefer the terminal (or a headless machine), the optional CLI is still
 available:

@@ -73,6 +73,7 @@ export function Home({
               <Button
                 tone="quiet"
                 className="!text-white hover:!bg-white/15"
+                busy={action.busy}
                 onClick={() => action.run(() => api.pause(60))}
               >
                 Pause for an hour
@@ -83,7 +84,7 @@ export function Home({
 
         {progress !== null && (status.state === 'uploading' || status.state === 'scanning') && (
           <div className="mt-5">
-            <Progress value={progress} onDark />
+            <Progress value={progress} onDark label="Backup progress" />
             <p className="mt-2 truncate text-xs text-white/80" title={status.current_path}>
               {status.files_done} of {status.files_total}
               {status.current_path ? ` · ${status.current_path}` : ''}

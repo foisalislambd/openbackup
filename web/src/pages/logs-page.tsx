@@ -76,7 +76,14 @@ export default function LogsPage() {
                     </p>
                   )}
                   {progress !== null && (
-                    <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800">
+                    <div
+                      className="mt-2 h-1.5 overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800"
+                      role="progressbar"
+                      aria-label={`${device.name} backup progress`}
+                      aria-valuenow={Math.round(progress)}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
                       <div
                         className="h-full rounded-full bg-brand-500 transition-all"
                         style={{ width: `${progress}%` }}
@@ -98,12 +105,16 @@ export default function LogsPage() {
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Search logs"
-              className="h-8 w-40 rounded-md border border-gray-200 bg-transparent px-2 text-xs outline-none focus:border-brand-400 dark:border-gray-700 sm:w-52"
+              aria-label="Search logs"
+              type="search"
+              className="h-8 w-40 rounded-md border border-gray-200 bg-transparent px-2 text-xs outline-none focus:border-brand-400 focus:ring-2 focus:ring-brand-500/25 dark:border-gray-700 sm:w-52"
             />
             <div className="flex items-center gap-1 text-xs">
             {(['all', 'files', 'problems'] as const).map((option) => (
               <button
                 key={option}
+                type="button"
+                aria-pressed={filter === option}
                 onClick={() => setFilter(option)}
                 className={`rounded-md px-2 py-1 font-medium ${
                   filter === option
@@ -120,13 +131,25 @@ export default function LogsPage() {
       >
         {shown.length === 0 ? (
           <Empty
-            title={filter === 'problems' ? 'No problems reported' : 'Nothing logged yet'}
-            hint="Activity shows up while devices back up."
+            title={
+              query.trim()
+                ? 'Nothing matches that search'
+                : filter === 'problems'
+                  ? 'No problems reported'
+                  : filter === 'files'
+                    ? 'No file activity yet'
+                    : 'Nothing logged yet'
+            }
+            hint={
+              query.trim()
+                ? 'Try a different word.'
+                : 'Activity shows up while devices back up.'
+            }
           />
         ) : (
           <ul className="divide-y divide-gray-100 dark:divide-gray-800">
-            {shown.map((event) => (
-              <li key={event.id} className="flex gap-3 py-3 first:pt-0 last:pb-0">
+            {shown.map((event, index) => (
+              <li key={event.id ?? `${event.at}-${index}`} className="flex gap-3 py-3 first:pt-0 last:pb-0">
                 <LevelDot level={event.level} />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-baseline gap-2">
@@ -141,12 +164,15 @@ export default function LogsPage() {
                     </div>
                   )}
                 </div>
-                <time className="shrink-0 text-xs text-gray-500" title={absolute(event.at)}>
+                <time dateTime={event.at} className="shrink-0 text-xs text-gray-500" title={absolute(event.at)}>
                   {relative(event.at)}
                 </time>
               </li>
             ))}
           </ul>
+        )}
+        {data.events.length >= 250 && (
+          <p className="mt-3 text-xs text-gray-500">Showing the latest 250 events.</p>
         )}
       </Card>
     </div>
@@ -156,5 +182,7 @@ export default function LogsPage() {
 function LevelDot({ level }: { level: string }) {
   const color =
     level === 'error' ? 'bg-error-500' : level === 'warn' ? 'bg-warning-500' : 'bg-gray-400'
-  return <span className={`mt-1.5 size-2 shrink-0 rounded-full ${color}`} aria-label={level} />
+  return (
+    <span className={`mt-1.5 size-2 shrink-0 rounded-full ${color}`} role="img" aria-label={level} />
+  )
 }

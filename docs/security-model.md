@@ -47,8 +47,11 @@ To report an actual flaw, see [SECURITY.md](../SECURITY.md).
 - **Root on the machine being backed up.** Same reasoning, without limits.
 - **A compromised GitHub release or install script.** The agent installer
   (`scripts/install-agent.sh`) is fetched from GitHub and downloads a release
-  binary from the same place. Treat the repo and release assets as trust roots —
-  verify checksums when you need stronger assurance.
+  binary from the same place, verifying it against the release's
+  `SHA256SUMS`. That catches a substituted or corrupted download, but the
+  checksum comes from the same release, so treat the repo and release assets
+  as trust roots. The desktop app's update check likewise only opens
+  download links under this project's own GitHub releases.
 - **Ransomware, on its own.** Version history helps a lot: encrypted-in-place files
   arrive as new versions, and older ones remain restorable within your retention
   window. But an attacker with your account credentials can delete backups from the

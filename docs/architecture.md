@@ -207,8 +207,9 @@ working server — it just embeds whatever dashboard was last built.
 ## The desktop app
 
 A separate Go module in [`desktop/`](../desktop/README.md), built with Wails. It
-is a client of the agent, not a second implementation: it calls the same `control`
-package and asks the running service to reload. It is a separate module because
+is not a second implementation: it runs the same engine in-process (closing
+the window hides to the tray and backups continue) and calls the same
+`control` package the CLI uses. It is a separate module because
 Wails links against the platform's webview, and the server and agent must stay
 pure-Go cross-compiles so one machine can build every release target.
 

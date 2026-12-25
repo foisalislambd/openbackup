@@ -774,3 +774,56 @@ func TestWipedIndexReusesParentSnapshot(t *testing.T) {
 		t.Fatalf("wiped index re-uploaded %d bytes; parent snapshot should have covered the files", got)
 	}
 }
+
+// A folder on a disconnected drive must not vanish from the newest snapshot:
+// "could not look" is not "deleted".
+func TestMissingRootFilesSurviveInNewestSnapshot(t *testing.T) {
+	f := newFixture(t)
+	f.write("Documents/a.txt", "content")
+	external := filepath.Join(t.TempDir(), "external")
+	if err := os.MkdirAll(external, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(external, "photo.txt"), []byte("photo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg.Roots = append(f.cfg.Roots, config.Root{Name: "external", Path: external, Enabled: true})
+	f.backup()
+	if _, ok := f.latestTree()["external/photo.txt"]; !ok {
+		t.Fatal("external file missing after first backup")
+	}
+	// Drive unplugged.
+	if err := os.Rename(external, external+"-gone"); err != nil {
+		t.Fatal(err)
+	}
+	f.backup()
+	tree := f.latestTree()
+	if _, ok := tree["external/photo.txt"]; !ok {
+		t.Errorf("missing root's files were dropped from the newest snapshot: %v", keysOf(tree))
+	}
+	if _, ok := tree["home/Documents/a.txt"]; !ok {
+		t.Errorf("present root's files missing: %v", keysOf(tree))
+	}
+}
+
+// A file that becomes unreadable keeps its last backed-up version.
+func TestUnreadableFileKeepsPreviousVersion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod does not simulate unreadable files on Windows")
+	}
+	f := newFixture(t)
+	f.write("Documents/locked.txt", "secret")
+	f.backup()
+	locked := filepath.Join(f.home, "Documents", "locked.txt")
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Skipf("cannot make file unreadable: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o644) })
+	if _, err := os.ReadFile(locked); err == nil {
+		t.Skip("running with privileges that ignore file permissions")
+	}
+	f.backup()
+	if _, ok := f.latestTree()["home/Documents/locked.txt"]; !ok {
+		t.Error("unreadable file was deleted from the newest snapshot")
+	}
+}

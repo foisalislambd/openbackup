@@ -4,7 +4,9 @@
 
 Install once on a cheap VPS. On your PC or Mac, connect with one short code. After that it quietly backs up your documents, photos, videos, and desktop. When something goes wrong — deleted file, broken laptop — you get your files back.
 
-Free. Open source (MIT). No subscription. Nothing phones home.
+Free. Open source (MIT). No subscription. No telemetry — the only outbound
+calls are to your own server, plus GitHub when you install or explicitly
+check for updates.
 
 ## Screenshots
 
@@ -54,7 +56,8 @@ If you’ve never heard of a “VPS”, that’s fine. Think of it as a small al
 - **Dashboard in the browser** — backup health, storage, alerts, and a file browser that can search, pin a backup, and download a file or folder as a ZIP
 - **Desktop app** (optional) — for people who prefer buttons over a terminal
 - **Optional encryption** — so even the server can’t read your files (you keep a recovery code)
-- **Windows, macOS, and Linux**
+- **Windows, macOS, and Linux** (desktop downloads for Windows/Linux; macOS
+  desktop builds from source)
 
 It does **not** try to clone your whole Windows/macOS install. It backs up *your* files — the ones you’d miss.
 
@@ -122,7 +125,7 @@ In the dashboard:
 
 ### Step 3 — Connect each computer
 
-**Windows:** download the desktop installer from [Releases](https://github.com/foisalislambd/openbackup/releases) and follow the app (one install — window + background agent).
+**Windows:** download the desktop installer from [Releases](https://github.com/foisalislambd/openbackup/releases) and follow the app (one install — window + background agent). Each release includes a `SHA256SUMS` file to verify downloads against.
 
 **Mac / Linux:**
 
@@ -237,6 +240,9 @@ For developers (build, architecture, with API): see [docs/development.md](docs/d
 
 Server, agent, dashboard, and desktop app work end to end.  
 Android is not ready yet. See [CHANGELOG.md](CHANGELOG.md).
+
+The server image is also published as `foisalislambd/openbackup` on Docker Hub
+and `ghcr.io/foisalislambd/openbackup` on GHCR.
 
 ---
 

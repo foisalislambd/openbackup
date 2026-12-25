@@ -1,8 +1,8 @@
 # CLI reference
 
 Two commands: `openbackup` on the machines being backed up, `openbackup-server`
-on the server. Both print help without arguments, and neither has a subcommand
-that needs a manual.
+on the server. `openbackup` with no arguments shows status (or how to connect);
+`openbackup-server` with no arguments starts the server. Both accept `--help`.
 
 Anything that changes settings applies to the running background service
 immediately, not on the next restart.
@@ -25,13 +25,14 @@ openbackup connect --server https://backup.example.com --code ABCD-EFGH-JKLM
 
 ```bash
 openbackup service install     # run in the background from login onwards
+openbackup disconnect          # log this device out locally; server backups stay
 ```
 
 ### Everyday use
 
 ```bash
 openbackup status              # is my data backed up, and if not, why not
-openbackup backup              # back up now and wait for it
+openbackup backup              # back up now (add --wait to wait for it to finish)
 openbackup pause --for 2h      # stop for a while (no flag: until resumed)
 openbackup resume
 ```
@@ -42,9 +43,10 @@ metered connection, a full-screen app, a low battery, a manual pause.
 ### Getting files back
 
 ```bash
-openbackup snapshots                          # the backups on the server
+openbackup snapshots                          # the backups on the server (--limit 20)
 openbackup find "tax return"                  # search the latest backup by name
                                               #   --snapshot <id>, --limit 25
+openbackup versions Documents/report.docx     # distinct versions of one file (--limit 20)
 openbackup restore --path Documents/report.docx --to .
 openbackup restore --snapshot snp_06fss... --to ./recovered
 ```
@@ -86,8 +88,10 @@ you lose the code.
 
 ```bash
 openbackup limit --upload 5MB    # cap the upload speed (0 for no limit)
+openbackup limit --cpu 70        # pause while the machine is busier than this %
 openbackup doctor                # check configuration, service, server, folders, backups
-openbackup run                   # run in the foreground, for debugging
+openbackup rules --category developer   # one exclusion category only
+openbackup run                   # run in the foreground, for debugging (--once: one backup)
 openbackup version
 ```
 

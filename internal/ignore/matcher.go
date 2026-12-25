@@ -168,6 +168,11 @@ func (m *Matcher) IsForbiddenRoot(abs string) Decision {
 	if norm == "" {
 		return Decision{}
 	}
+	if norm == "/" || (len(norm) == 2 && norm[1] == ':') {
+		// The filesystem root itself ("/" or a Windows drive root) is never
+		// a backup root, whatever categories are disabled.
+		return Decision{Skip: true, Reason: "the filesystem root cannot be a backup folder", Rule: norm, Category: CategorySystem}
+	}
 	for _, r := range m.systemRoots {
 		if norm == r.Pattern {
 			return Decision{Skip: true, Reason: r.Reason, Rule: r.Pattern, Category: CategorySystem}
@@ -265,7 +270,7 @@ func (m *Matcher) ObserveDirectory(rel string, names []string, readIgnore func()
 	}
 	var content []byte
 	for _, name := range names {
-		if name == IgnoreFileName {
+		if name == IgnoreFileName || (m.fold && strings.EqualFold(name, IgnoreFileName)) {
 			if readIgnore != nil {
 				content, _ = readIgnore()
 			}
@@ -284,7 +289,11 @@ func (m *Matcher) setFileRules(dir string, content []byte) {
 		return
 	}
 	if len(content) > maxIgnoreFile {
-		content = content[:maxIgnoreFile]
+		// Documented behaviour is that an oversized file is not read at
+		// all; truncating it would apply a partial rule set the author
+		// never wrote (and could cut a negation off the end).
+		delete(m.fileRules, key)
+		return
 	}
 	var pats []*Pattern
 	for line := range strings.SplitSeq(string(content), "\n") {
@@ -372,12 +381,12 @@ func (m *Matcher) Match(relPath string, isDir bool) Decision {
 			}
 		}
 	}
-	if excluded != nil {
-		if excluded.Negated() {
-			return Decision{}
-		}
+	if excluded != nil && !excluded.Negated() {
 		return Decision{Skip: true, Reason: excluded.Reason(), Rule: excluded.String()}
 	}
+	// A negated last exclude match only cancels the exclude layer; it must
+	// not re-include a path the ignore files or built-in rules skip. (The
+	// documented absolute override is ignore.include, checked above.)
 	if decided, d := m.matchIgnoreFiles(rel, cands); decided {
 		return d
 	}

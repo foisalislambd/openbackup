@@ -44,7 +44,7 @@ export function useLoader<T>(fetcher: () => Promise<T>, options: Options = {}): 
 
   const reload = useCallback(() => setNonce((n) => n + 1), [])
 
-  const inflight = useRef(false)
+  const inflightSeq = useRef(0)
 
   useEffect(() => {
     let active = true
@@ -58,9 +58,12 @@ export function useLoader<T>(fetcher: () => Promise<T>, options: Options = {}): 
     }
 
     const run = () => {
-      if (inflight.current) return
+      // Dedupe polls of the same query, but never block a newer query behind
+      // a slow older one — its result is discarded by the seq check, so
+      // blocking here would leave the page loading forever.
+      if (inflightSeq.current === seq) return
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      inflight.current = true
+      inflightSeq.current = seq
       // A slow poll must never overwrite a newer answer: only the most recent
       // request is allowed to set state.
       fetcherRef.current().then(
@@ -73,7 +76,7 @@ export function useLoader<T>(fetcher: () => Promise<T>, options: Options = {}): 
           }
         },
       ).finally(() => {
-        inflight.current = false
+        if (inflightSeq.current === seq) inflightSeq.current = 0
       })
     }
 
@@ -122,8 +125,14 @@ export function message(err: unknown, fallback = 'Something went wrong'): string
 export function useAction() {
   const [busy, setBusy] = useState<string>()
   const [error, setError] = useState<string>()
+  const busyRef = useRef(false)
 
   const run = useCallback(async (label: string, fn: () => Promise<unknown>, after?: () => void) => {
+    // One mutation at a time per hook: a double-click must not send the same
+    // delete/pin/command twice, and the first finisher must not clear the
+    // second one's busy state.
+    if (busyRef.current) return
+    busyRef.current = true
     setBusy(label)
     setError(undefined)
     try {
@@ -132,6 +141,7 @@ export function useAction() {
     } catch (err) {
       setError(message(err, 'That did not work'))
     } finally {
+      busyRef.current = false
       setBusy(undefined)
     }
   }, [])

@@ -54,7 +54,7 @@ export function Logs({ status }: { status: Overview }) {
             </p>
             {restore.of_files > 0 && (
               <div className="mt-3">
-                <Progress value={(restore.files / restore.of_files) * 100} />
+                <Progress value={(restore.files / restore.of_files) * 100} label="Restore progress" />
               </div>
             )}
             <p className="mt-2 text-xs text-ink-muted">
@@ -71,7 +71,7 @@ export function Logs({ status }: { status: Overview }) {
             </p>
             {progress !== null && (
               <div className="mt-3">
-                <Progress value={progress} />
+                <Progress value={progress} label="Backup progress" />
               </div>
             )}
           </div>
@@ -126,7 +126,12 @@ export function Logs({ status }: { status: Overview }) {
       </Card>
 
       <div className="flex flex-wrap gap-2">
-        <Button tone="quiet" onClick={() => void api.openLogFolder()}>
+        <Button
+          tone="quiet"
+          onClick={() =>
+            void api.openLogFolder().catch((err) => setError(message(err)))
+          }
+        >
           Open log folder
         </Button>
       </div>

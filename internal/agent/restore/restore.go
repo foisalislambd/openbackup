@@ -72,7 +72,12 @@ type Result struct {
 	BytesWritten  int64
 	// Failed lists files that could not be restored, with the reason. A restore
 	// reports partial success rather than pretending it all worked.
-	Failed   []string
+	Failed []string
+	// FailedCount is the true number of failures; Failed is capped so a
+	// snapshot with a million bad entries cannot exhaust memory.
+	FailedCount int64
+	// Matched counts entries the server returned for the requested prefix.
+	Matched  int64
 	Duration time.Duration
 }
 
@@ -107,6 +112,18 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	start := time.Now()
 	result := &Result{}
+	addFailed := func(msg string) {
+		result.FailedCount++
+		if len(result.Failed) < 1000 {
+			result.Failed = append(result.Failed, msg)
+		}
+	}
+	type dirMeta struct {
+		dest string
+		mode uint32
+		mt   time.Time
+	}
+	var dirs []dirMeta
 	var filesDone atomic.Int64
 	cursor := ""
 	seenCursors := map[string]bool{}
@@ -124,12 +141,18 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			if err := ctx.Err(); err != nil {
 				return result, err
 			}
-			dest, err := safeJoin(target, relativeName(entry.Path, opts.Prefix))
+			result.Matched++
+			rel, ok := relativeName(entry.Path, opts.Prefix)
+			if !ok {
+				addFailed(fmt.Sprintf("%s: entry is outside the requested path %q", entry.Path, opts.Prefix))
+				continue
+			}
+			dest, err := safeJoin(target, rel)
 			if err != nil {
 				// A path that escapes the target is either a bug or an attack; in
 				// both cases it must not be written.
 				log.Error("refusing to restore an unsafe path", "path", entry.Path, "error", err)
-				result.Failed = append(result.Failed, fmt.Sprintf("%s: %v", entry.Path, err))
+				addFailed(fmt.Sprintf("%s: %v", entry.Path, err))
 				continue
 			}
 
@@ -137,25 +160,46 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			case api.EntryDir:
 				if !opts.DryRun {
 					if err := ensureNoSymlinkAncestors(target, dest); err != nil {
-						result.Failed = append(result.Failed, fmt.Sprintf("%s: %v", entry.Path, err))
+						addFailed(fmt.Sprintf("%s: %v", entry.Path, err))
+						continue
+					}
+					if fi, lerr := os.Lstat(dest); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+						addFailed(fmt.Sprintf("%s: %s is a symlink; refusing to restore a directory over it", entry.Path, dest))
 						continue
 					}
 					if err := os.MkdirAll(dest, 0o755); err != nil {
-						result.Failed = append(result.Failed, fmt.Sprintf("%s: %v", entry.Path, err))
+						addFailed(fmt.Sprintf("%s: %v", entry.Path, err))
+					} else {
+						// Mode/mtime are applied after all files are written:
+						// a read-only directory must not block its own children,
+						// and writing children would bump the mtime anyway.
+						dirs = append(dirs, dirMeta{dest: dest, mode: entry.Mode, mt: entry.ModTime})
 					}
 				}
 				continue
+			case api.EntryFile:
+				// handled below
+			case api.EntrySymlink:
+				// handled below
+			default:
+				addFailed(fmt.Sprintf("%s: unknown entry type %q", entry.Path, entry.Type))
+				continue
+			}
+			if entry.Type == api.EntryDir {
+				continue
+			}
+			switch entry.Type {
 
 			case api.EntrySymlink:
 				if opts.DryRun {
 					continue
 				}
 				if err := ensureNoSymlinkAncestors(target, dest); err != nil {
-					result.Failed = append(result.Failed, fmt.Sprintf("%s: %v", entry.Path, err))
+					addFailed(fmt.Sprintf("%s: %v", entry.Path, err))
 					continue
 				}
 				if err := restoreSymlink(dest, entry, opts.Conflict); err != nil {
-					result.Failed = append(result.Failed, fmt.Sprintf("%s: %v", entry.Path, err))
+					addFailed(fmt.Sprintf("%s: %v", entry.Path, err))
 				}
 				continue
 			}
@@ -163,7 +207,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			if !opts.DryRun {
 				if err := ensureNoSymlinkAncestors(target, dest); err != nil {
 					log.Error("refusing to restore through a symlinked folder", "path", entry.Path, "error", err)
-					result.Failed = append(result.Failed, fmt.Sprintf("%s: %v", entry.Path, err))
+					addFailed(fmt.Sprintf("%s: %v", entry.Path, err))
 					continue
 				}
 			}
@@ -172,7 +216,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			switch {
 			case err != nil:
 				log.Warn("could not restore a file", "path", entry.Path, "error", err)
-				result.Failed = append(result.Failed, fmt.Sprintf("%s: %v", entry.Path, err))
+				addFailed(fmt.Sprintf("%s: %v", entry.Path, err))
 			case skipped:
 				result.FilesSkipped++
 			default:
@@ -197,13 +241,27 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		cursor = next
 	}
 
+	// Apply directory metadata deepest-first.
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if dirs[i].mode != 0 {
+			_ = os.Chmod(dirs[i].dest, os.FileMode(dirs[i].mode).Perm())
+		}
+		if !dirs[i].mt.IsZero() {
+			_ = os.Chtimes(dirs[i].dest, time.Now(), dirs[i].mt)
+		}
+	}
 	result.Duration = time.Since(start)
+	if opts.Prefix != "" && result.Matched == 0 {
+		return result, fmt.Errorf("restore: nothing in this backup matches %q", opts.Prefix)
+	}
 	return result, nil
 }
 
 // restoreFile writes one file, verifying it before it is put in place.
 func restoreFile(ctx context.Context, opts Options, entry api.Entry, dest string) (written int64, skipped bool, err error) {
-	if existing, statErr := os.Stat(dest); statErr == nil {
+	// Lstat, not Stat: a broken symlink at dest is still an existing file
+	// the skip policy promised to leave alone.
+	if existing, statErr := os.Lstat(dest); statErr == nil {
 		switch opts.Conflict {
 		case ConflictSkip:
 			return 0, true, nil
@@ -245,7 +303,7 @@ func restoreFile(ctx context.Context, opts Options, entry api.Entry, dest string
 	for _, digest := range entry.Chunks {
 		blob, err := opts.Client.GetChunk(ctx, digest)
 		if err != nil {
-			return 0, false, fmt.Errorf("fetch chunk %s: %w", digest[:12], err)
+			return 0, false, fmt.Errorf("fetch chunk %s: %w", shortDigest(digest), err)
 		}
 		plain, err := opts.Codec.Decode(blob)
 		if err != nil {
@@ -253,12 +311,12 @@ func restoreFile(ctx context.Context, opts Options, entry api.Entry, dest string
 				return 0, false, errors.New("this data is encrypted with a different key; " +
 					"restore from a device that holds the right key, or supply the recovery code")
 			}
-			return 0, false, fmt.Errorf("decode chunk %s: %w", digest[:12], err)
+			return 0, false, fmt.Errorf("decode chunk %s: %w", shortDigest(digest), err)
 		}
 		// Each chunk is checked against its own content address, so corruption
 		// anywhere between the server's disk and this file is caught.
 		if hash.Sum(plain) != digest {
-			return 0, false, fmt.Errorf("chunk %s failed its integrity check", digest[:12])
+			return 0, false, fmt.Errorf("chunk %s failed its integrity check", shortDigest(digest))
 		}
 		if _, err := tmp.Write(plain); err != nil {
 			return 0, false, err
@@ -269,6 +327,9 @@ func restoreFile(ctx context.Context, opts Options, entry api.Entry, dest string
 		written += int64(len(plain))
 	}
 
+	if entry.Size >= 0 && written != entry.Size {
+		return 0, false, fmt.Errorf("the restored file is %d bytes but the backup recorded %d", written, entry.Size)
+	}
 	// The whole-file digest catches a truncated or reordered chunk list, which no
 	// per-chunk check can see.
 	if entry.Digest != "" && verifier.Hex() != entry.Digest {
@@ -299,11 +360,19 @@ func restoreFile(ctx context.Context, opts Options, entry api.Entry, dest string
 // platform refuses (Windows needs privileges for links).
 func restoreSymlink(dest string, entry api.Entry, conflict Conflict) error {
 	if _, err := os.Lstat(dest); err == nil {
-		if conflict != ConflictOverwrite {
+		switch conflict {
+		case ConflictSkip:
 			return nil
-		}
-		if err := os.Remove(dest); err != nil {
-			return err
+		case ConflictRename:
+			next, ok := uniqueName(dest)
+			if !ok {
+				return fmt.Errorf("could not find a free name next to %s", dest)
+			}
+			dest = next
+		case ConflictOverwrite:
+			if err := os.Remove(dest); err != nil {
+				return err
+			}
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
@@ -311,24 +380,43 @@ func restoreSymlink(dest string, entry api.Entry, conflict Conflict) error {
 	}
 	if err := os.Symlink(entry.LinkTarget, dest); err != nil {
 		// Falling back to a plain file keeps the information rather than losing
-		// the entry entirely.
-		return os.WriteFile(dest+".symlink", []byte(entry.LinkTarget+"\n"), 0o644)
+		// the entry entirely. O_EXCL: dest+".symlink" may itself be a symlink
+		// pointing outside the target, and WriteFile would follow it.
+		f, ferr := os.OpenFile(dest+".symlink", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if ferr != nil {
+			return ferr
+		}
+		if _, ferr := f.WriteString(entry.LinkTarget + "\n"); ferr != nil {
+			_ = f.Close()
+			return ferr
+		}
+		return f.Close()
 	}
 	return nil
 }
 
+func shortDigest(d string) string {
+	if len(d) > 12 {
+		return d[:12]
+	}
+	return d
+}
+
 // relativeName strips the requested prefix so restoring a folder does not
 // recreate the entire original tree under the target.
-func relativeName(entryPath, prefix string) string {
-	name := strings.Trim(entryPath, "/")
-	prefix = strings.Trim(prefix, "/")
+func relativeName(entryPath, prefix string) (string, bool) {
+	name := strings.Trim(strings.ReplaceAll(entryPath, `\`, "/"), "/")
+	prefix = strings.Trim(strings.ReplaceAll(prefix, `\`, "/"), "/")
 	if prefix == "" {
-		return name
+		return name, name != ""
 	}
 	if name == prefix {
-		return path.Base(name)
+		return path.Base(name), true
 	}
-	return strings.TrimPrefix(name, prefix+"/")
+	if strings.HasPrefix(name, prefix+"/") {
+		return strings.TrimPrefix(name, prefix+"/"), true
+	}
+	return "", false
 }
 
 // safeJoin resolves name under root, refusing anything that would escape it.
@@ -350,10 +438,16 @@ func safeJoin(root, name string) (string, error) {
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path %q would escape the restore folder", name)
 	}
-	// A reserved Windows device name would make the write go somewhere very
-	// surprising.
-	if isReservedName(filepath.Base(joined)) {
-		return "", fmt.Errorf("path %q uses a reserved name", name)
+	if rel == "." {
+		return "", fmt.Errorf("path %q does not name a file inside the restore folder", name)
+	}
+	// A reserved Windows device name in any component would make the write
+	// go somewhere very surprising; so would a trailing dot or space, which
+	// Windows silently strips ("file.txt " becomes "file.txt").
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if isReservedName(seg) || strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return "", fmt.Errorf("path %q uses a reserved or ambiguous name %q", name, seg)
+		}
 	}
 	return joined, nil
 }
@@ -383,7 +477,7 @@ func uniqueName(dest string) (string, bool) {
 	base := strings.TrimSuffix(dest, ext)
 	for i := 1; i < 1000; i++ {
 		candidate := fmt.Sprintf("%s (restored %d)%s", base, i, ext)
-		if _, err := os.Stat(candidate); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
 			return candidate, true
 		}
 	}
@@ -407,8 +501,15 @@ func ensureNoSymlinkAncestors(target, dest string) error {
 	if rel == "." {
 		return nil
 	}
+	// Only ancestors: the final component is handled by the conflict policy
+	// (skip leaves an existing symlink alone, overwrite replaces the link
+	// itself via rename, neither follows it).
+	segs := strings.Split(filepath.FromSlash(rel), string(filepath.Separator))
+	if len(segs) > 0 {
+		segs = segs[:len(segs)-1]
+	}
 	cur := target
-	for _, seg := range strings.Split(filepath.FromSlash(rel), string(filepath.Separator)) {
+	for _, seg := range segs {
 		if seg == "" || seg == "." {
 			continue
 		}

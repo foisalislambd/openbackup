@@ -31,7 +31,9 @@ embedded.go         in-process backup engine + login autostart
 main.go             window setup, --background, single-instance lock
 agent_mode.go       optional service/run without opening the window
 tray.go             notification-area icon, menu and state
+update.go           update check against GitHub Releases (manual, from Settings)
 platform.go         notifications, revealing paths, single-instance
+raise_*.go          second launch raises the running window (Unix socket)
 process_*.go        per-platform "is this pid alive"
 trayicon_*.go       per-platform icon format (Windows needs an ICO)
 build/icons/        the generator for the app and tray icons

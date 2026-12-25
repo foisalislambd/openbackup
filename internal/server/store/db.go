@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,8 +54,22 @@ func OpenDB(ctx context.Context, path string) (*DB, error) {
 	if strings.EqualFold(os.Getenv("OPENBACKUP_SQLITE_SYNC"), "FULL") {
 		syncMode = "FULL"
 	}
-	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)" +
-		"&_pragma=synchronous(" + syncMode + ")&_pragma=foreign_keys(ON)&_txlock=immediate"
+	// Build the DSN as a URL so a data directory containing '?', '#' or spaces
+	// cannot truncate the path or smuggle extra pragmas into the connection.
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "busy_timeout(10000)")
+	q.Add("_pragma", "synchronous("+syncMode+")")
+	q.Add("_pragma", "foreign_keys(ON)")
+	// INCREMENTAL auto-vacuum only takes effect on a fresh database (or after
+	// a full VACUUM); Vacuum() below handles pre-existing databases.
+	q.Add("_pragma", "auto_vacuum(INCREMENTAL)")
+	q.Set("_txlock", "immediate")
+	dsn := sqliteFileDSN(absPath, q.Encode())
 	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -70,11 +85,31 @@ func OpenDB(ctx context.Context, path string) (*DB, error) {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
 	}
 	db := &DB{sql: sqlDB}
+	// Must be set before the first table is created to take effect on a
+	// fresh database; a no-op for existing ones (Vacuum handles those).
+	_, _ = sqlDB.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`)
 	if err := db.migrate(ctx); err != nil {
 		_ = sqlDB.Close()
 		return nil, err
 	}
 	return db, nil
+}
+
+// sqliteFileDSN builds a file: URI with each path segment escaped, keeping a
+// Windows drive letter intact (file:///C:/data/openbackup.db).
+func sqliteFileDSN(absPath, query string) string {
+	parts := strings.Split(filepath.ToSlash(absPath), "/")
+	for i, part := range parts {
+		if i == 0 && len(part) == 2 && part[1] == ':' {
+			continue // drive letter
+		}
+		parts[i] = url.PathEscape(part)
+	}
+	joined := strings.Join(parts, "/")
+	if !strings.HasPrefix(joined, "/") {
+		joined = "/" + joined
+	}
+	return "file://" + joined + "?" + query
 }
 
 // Close releases the database.
@@ -295,6 +330,31 @@ CREATE TABLE integrity_runs (
     detail      TEXT NOT NULL DEFAULT ''
 );
 `},
+	// Indexes for the maintenance hot paths (GC candidate scan, cascade tree,
+	// event/session/token pruning, integrity sampling), plus a uniqueness
+	// guarantee for open alerts so concurrent reconcile passes cannot stack
+	// duplicate rows. Existing duplicate open alerts are acknowledged first,
+	// keeping the newest of each (user, device, kind).
+	{"0006_indexes_and_alert_uniqueness", `
+CREATE INDEX IF NOT EXISTS idx_chunks_created ON chunks(created_at);
+CREATE INDEX IF NOT EXISTS idx_snapshots_parent ON snapshots(parent_id);
+CREATE INDEX IF NOT EXISTS idx_snapshots_status ON snapshots(status, started_at);
+CREATE INDEX IF NOT EXISTS idx_events_at ON events(at);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_join_tokens_expires ON join_tokens(expires_at);
+CREATE INDEX IF NOT EXISTS idx_integrity_checked ON integrity_state(checked_at);
+UPDATE alerts SET acked_at = opened_at
+ WHERE acked_at IS NULL AND id NOT IN (
+   SELECT id FROM alerts a WHERE a.acked_at IS NULL AND NOT EXISTS (
+     SELECT 1 FROM alerts b
+      WHERE b.acked_at IS NULL AND b.user_id = a.user_id
+        AND b.device_id = a.device_id AND b.kind = a.kind
+        AND (b.opened_at > a.opened_at OR (b.opened_at = a.opened_at AND b.id > a.id))
+   )
+ );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_alerts_open_unique
+  ON alerts(user_id, device_id, kind) WHERE acked_at IS NULL;
+`},
 }
 
 func (db *DB) migrate(ctx context.Context) error {
@@ -302,6 +362,34 @@ func (db *DB) migrate(ctx context.Context) error {
         name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
 		return fmt.Errorf("store: create migrations table: %w", err)
 	}
+	// A database migrated by a newer server must not be opened by this binary:
+	// unknown schema changes could be silently misread or corrupted. Refuse
+	// loudly instead (downgrading is documented as unsupported).
+	known := make(map[string]struct{}, len(migrations))
+	for _, m := range migrations {
+		known[m.name] = struct{}{}
+	}
+	rows, err := db.sql.QueryContext(ctx, `SELECT name FROM schema_migrations`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		if _, ok := known[name]; !ok {
+			rows.Close()
+			return fmt.Errorf("store: database schema %q is newer than this server; refusing to open (upgrade the server, do not downgrade)", name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
 	for _, m := range migrations {
 		var exists int
 		err := db.sql.QueryRowContext(ctx, `SELECT 1 FROM schema_migrations WHERE name = ?`, m.name).Scan(&exists)
@@ -313,6 +401,19 @@ func (db *DB) migrate(ctx context.Context) error {
 		}
 		tx, err := db.sql.BeginTx(ctx, nil)
 		if err != nil {
+			return err
+		}
+		// Re-check inside the write transaction: the CLI (user add / check) can
+		// open the same database while the server is starting, and both
+		// processes must not apply the same migration twice.
+		var applied int
+		err = tx.QueryRowContext(ctx, `SELECT 1 FROM schema_migrations WHERE name = ?`, m.name).Scan(&applied)
+		if err == nil {
+			_ = tx.Rollback()
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			_ = tx.Rollback()
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, m.stmt); err != nil {
@@ -332,9 +433,39 @@ func (db *DB) migrate(ctx context.Context) error {
 }
 
 // Vacuum reclaims space after large deletions. Called by the retention job.
+//
+// incremental_vacuum is a no-op unless the database was created with
+// auto_vacuum=INCREMENTAL, so pre-existing databases need one full VACUUM
+// (which also enables incremental mode for the future). The full rewrite is
+// only done when the freelist is actually large.
 func (db *DB) Vacuum(ctx context.Context) error {
-	_, err := db.sql.ExecContext(ctx, `PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE)`)
-	return err
+	var pageSize, freelist, autoVacuum int64
+	if err := db.sql.QueryRowContext(ctx, `PRAGMA page_size`).Scan(&pageSize); err != nil {
+		return err
+	}
+	if err := db.sql.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freelist); err != nil {
+		return err
+	}
+	if err := db.sql.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&autoVacuum); err != nil {
+		return err
+	}
+	if autoVacuum == 2 { // INCREMENTAL
+		if _, err := db.sql.ExecContext(ctx, `PRAGMA incremental_vacuum`); err != nil {
+			return err
+		}
+	} else if pageSize > 0 && freelist*pageSize >= 64<<20 {
+		if _, err := db.sql.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
+			return err
+		}
+		if _, err := db.sql.ExecContext(ctx, `VACUUM`); err != nil {
+			return err
+		}
+	}
+	// Checkpoint separately: a multi-statement Exec is not guaranteed to run
+	// every statement, and the truncate is what actually returns WAL space.
+	var busy, logPages, checkpointed int64
+	return db.sql.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).
+		Scan(&busy, &logPages, &checkpointed)
 }
 
 // nowMillis is the single time source for stored timestamps.

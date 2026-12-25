@@ -101,7 +101,7 @@ Section "uninstall"
     ; Legacy / mistaken path from older installers.
     RMDir /r "$APPDATA\${PRODUCT_EXECUTABLE}"
 
-    RMDir /r $INSTDIR
+    RMDir /r "$INSTDIR"
 
     Delete "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk"
     Delete "$DESKTOP\${INFO_PRODUCTNAME}.lnk"
@@ -111,6 +111,15 @@ Section "uninstall"
 
     !insertmacro wails.deleteUninstaller
 SectionEnd
+
+; Uninstall deletes the local configuration, which holds the device token
+; and — with encryption on — the only on-device copy of the recovery code.
+; Say so before anything is removed, not in a changelog afterwards.
+Function un.onInit
+  MessageBox MB_YESNO|MB_ICONEXCLAMATION "Uninstalling OpenBackup deletes its local settings on this PC, including the encryption recovery code stored here. Backups on the server are not deleted, but encrypted backups cannot be opened without that code.$\r$\n$\r$\nContinue?" IDYES done
+  Abort
+  done:
+FunctionEnd
 
 Function un.StopOpenBackup
   DetailPrint "Stopping OpenBackup if it is running..."

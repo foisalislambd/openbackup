@@ -19,7 +19,7 @@ make            # dashboard + embed + binaries into ./bin
 make build      # binaries only, reusing the embedded dashboard
 make web        # dashboard only
 make test       # tests
-make check      # gofmt, vet, tests: what CI runs
+make check      # gofmt, vet, tests: the local subset of CI
 make clean
 ```
 
@@ -88,9 +88,8 @@ make desktop-check   # go vet and tsc
 ```
 
 Point it at the same throwaway config with `OPENBACKUP_CONFIG` and
-`OPENBACKUP_STATE_DIR`. It needs a server to talk to, and it expects the agent
-service to be running — without one it says so, which is the correct behaviour, not
-a bug.
+`OPENBACKUP_STATE_DIR`. It needs a server to connect to; the backup engine
+runs inside the app process, so no separate agent service is required.
 
 Build it with `wails build`, never plain `go build`: Wails refuses to run a binary
 built without its tags, and the failure is a dialog rather than a compile error.
@@ -128,7 +127,8 @@ change a file, back up again, restore elsewhere, `diff`.
 - `gofmt`, `go vet`, `go mod tidy` cleanliness, and `shellcheck` on the installers
 - cross-compilation for every release target with `CGO_ENABLED=0`
 - the dashboard's typecheck, lint and build, then a real embed into the server
-- the desktop app on Windows and Linux, including the NSIS installer
+- the desktop app on Windows and Linux (vet, tests, frontend typecheck and
+  lint), including the NSIS installer
 - a container build with a smoke test that hits `/api/v1/health` and the dashboard
 
 A green pipeline should mean a working local build, so if it diverges, that is a bug
@@ -157,7 +157,9 @@ To publish:
 
 Each release includes:
 
-- cross-compiled **agent + server** binaries (`make release`)
+- cross-compiled **agent + server** binaries (`make release`: Linux
+  amd64/arm64/arm, macOS amd64/arm64, Windows amd64/arm64), with a
+  `SHA256SUMS` covering every release asset
 - **Windows** desktop app + NSIS installer
 - **Linux** desktop app (`amd64`, built with `webkit2_41`)
 - **Docker Hub** image `foisalislambd/openbackup` and **GHCR** image

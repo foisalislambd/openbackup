@@ -5,7 +5,9 @@
 import { Link, useNavigate } from 'react-router-dom'
 import { api, type ActivityEvent, type BackupAlert, type Device, type Snapshot, type Usage } from '@/lib/api'
 import { bytes, count, platformLabel, relative } from '@/lib/format'
-import { useLoader } from '@/lib/use-loader'
+import { message, useLoader } from '@/lib/use-loader'
+import { useToast } from '@/lib/toast-context'
+import { useState } from 'react'
 import { HealthBadge } from '@/components/health-badge'
 import { Button, Empty, ErrorNote, Meter, Stat } from '@/components/ui'
 import { OverviewSkeleton } from '@/components/skeleton'
@@ -24,12 +26,14 @@ export default function HomePage() {
   const navigate = useNavigate()
   const { data, error, loading, reload } = useLoader<Overview>(
     async () => {
+      // Alerts/activity are decoration: their failure must not blank the
+      // whole overview. Devices, usage and snapshots are the page.
       const [devices, usage, snapshots, alerts, events] = await Promise.all([
         api.devices(),
         api.usage(),
         api.snapshots(),
-        api.alerts(),
-        api.events(8),
+        api.alerts().catch(() => [] as BackupAlert[]),
+        api.events(8).catch(() => [] as ActivityEvent[]),
       ])
       return { devices, usage, snapshots, alerts, events }
     },
@@ -115,13 +119,17 @@ export default function HomePage() {
         <Stat label="Devices" value={count(devices.length)} hint={`${problems.length} needing attention`} />
         <Stat
           label="Files protected"
-          value={count(newest?.file_count)}
-          hint={newest ? `as of ${relative(newest.started_at)}` : 'no backups yet'}
+          value={count(
+            latestByDevice.length
+              ? latestByDevice.reduce((sum, s) => sum + (s.file_count || 0), 0)
+              : undefined,
+          )}
+          hint={newest ? `latest backup ${relative(newest.started_at)}` : 'no backups yet'}
         />
         <Stat
           label="Stored on server"
           value={bytes(usage.stored_bytes)}
-          hint={`${bytes(usage.logical_bytes)} logical · ${usage.dedup_ratio.toFixed(1)}× saved`}
+          hint={`${bytes(usage.logical_bytes)} logical${usage.dedup_ratio > 1 ? ` · ${usage.dedup_ratio.toFixed(1)}× saved` : ''}`}
           tone="good"
         />
         <Stat label="Backups kept" value={count(usage.snapshot_count)} hint={`${count(usage.chunk_count)} unique blocks`} />
@@ -209,16 +217,18 @@ export default function HomePage() {
           <Empty title="No activity yet" hint="A backup will show up here as it runs." />
         ) : (
           <ul>
-            {events.map((event) => (
+            {events.map((event, index) => (
               <li
-                key={`${event.at}-${event.message}`}
+                key={event.id ?? `${event.at}-${index}`}
                 className="flex flex-col gap-0.5 border-b border-gray-100 px-5 py-3 last:border-0 sm:flex-row sm:items-baseline sm:justify-between dark:border-gray-800"
               >
                 <div className="min-w-0">
                   <div className="truncate text-sm">{event.message}</div>
                   {event.device_name && <div className="text-xs text-gray-500">{event.device_name}</div>}
                 </div>
-                <div className="shrink-0 text-xs text-gray-500">{relative(event.at)}</div>
+                <time dateTime={event.at} className="shrink-0 text-xs text-gray-500">
+                  {relative(event.at)}
+                </time>
               </li>
             ))}
           </ul>
@@ -229,6 +239,8 @@ export default function HomePage() {
 }
 
 function AlertsPanel({ alerts, onDismissed }: { alerts: BackupAlert[]; onDismissed: () => void }) {
+  const [busyId, setBusyId] = useState<string>()
+  const toast = useToast()
   if (alerts.length === 0) return null
   return (
     <section id="alerts" className="space-y-2" aria-label="Alerts">
@@ -247,11 +259,22 @@ function AlertsPanel({ alerts, onDismissed }: { alerts: BackupAlert[]; onDismiss
           </div>
           <Button
             variant="ghost"
+            disabled={busyId === alert.id}
             onClick={() => {
-              void api.ackAlert(alert.id).then(onDismissed)
+              setBusyId(alert.id)
+              api.ackAlert(alert.id).then(
+                () => {
+                  setBusyId(undefined)
+                  onDismissed()
+                },
+                (err: unknown) => {
+                  setBusyId(undefined)
+                  toast.push(message(err, 'Could not dismiss that alert'), 'bad')
+                },
+              )
             }}
           >
-            Dismiss
+            {busyId === alert.id ? 'Dismissing…' : 'Dismiss'}
           </Button>
         </div>
       ))}
@@ -264,11 +287,18 @@ function DeviceProgress({ device }: { device: Device }) {
   const ratio = Math.max(0, Math.min(1, (device.files_done ?? 0) / device.files_total))
   return (
     <div className="mt-2 max-w-xs sm:ml-auto">
-      <div className="progress-track" aria-hidden>
+      <div
+        className="progress-track"
+        role="progressbar"
+        aria-label="Backup progress"
+        aria-valuenow={Math.round(ratio * 100)}
+        aria-valuemin={0}
+        aria-valuemax={100}
+      >
         <div className="progress-fill" style={{ width: `${ratio * 100}%` }} />
       </div>
       <div className="mt-1 truncate text-[11px] text-gray-500">
-        {device.files_done} / {device.files_total}
+        {device.files_done ?? 0} / {device.files_total}
         {device.current_path ? ` · ${device.current_path}` : ''}
       </div>
     </div>
@@ -369,7 +399,11 @@ function HealthBanner({ devices, newest }: { devices: Device[]; newest?: Snapsho
       tone="good"
       eyebrow="All good"
       title="Everything is backed up"
-      description={`Last run ${relative(newest?.started_at)} · ${count(newest?.file_count)} files.`}
+      description={
+        newest
+          ? `Last run ${relative(newest.started_at)} · ${count(newest.file_count)} files.`
+          : 'Devices are connected and healthy.'
+      }
       primary={{ to: '/files', label: 'Browse files' }}
       secondary={{ to: '/devices', label: 'Devices' }}
     />

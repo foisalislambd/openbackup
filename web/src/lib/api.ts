@@ -157,15 +157,27 @@ export class ApiError extends Error {
   }
 }
 
+let redirectingToSignIn = false
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/api/v1/ui${path}`, {
-    ...init,
-    headers: {
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-      ...init?.headers,
-    },
-    credentials: 'same-origin',
-  })
+  let response: Response
+  try {
+    response = await fetch(`/api/v1/ui${path}`, {
+      ...init,
+      headers: {
+        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+        ...init?.headers,
+      },
+      credentials: 'same-origin',
+      // A hung server must not leave every page on a skeleton forever.
+      signal: init?.signal ?? AbortSignal.timeout(30_000),
+    })
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'TimeoutError') {
+      throw new ApiError('The server took too long to respond. Try again.', 0)
+    }
+    throw new ApiError('Could not reach the server. Check your connection and try again.', 0)
+  }
 
   if (response.status === 204) {
     return undefined as T
@@ -175,7 +187,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let body: Record<string, unknown> = {}
   if (text) {
     try {
-      body = JSON.parse(text) as Record<string, unknown>
+      const parsed: unknown = JSON.parse(text)
+      body =
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : {}
     } catch {
       if (!response.ok) {
         throw new ApiError(`Request failed (${response.status})`, response.status)
@@ -195,7 +211,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       path !== '/login' &&
       path !== '/setup'
     ) {
-      window.location.assign('/')
+      // Reload in place so bootstrap shows sign-in without losing the deep
+      // link the user was on; guard so parallel failures reload only once.
+      if (!redirectingToSignIn) {
+        redirectingToSignIn = true
+        window.location.assign(window.location.pathname + window.location.search)
+      }
     }
     throw new ApiError(
       typeof body.error === 'string' ? body.error : `Request failed (${response.status})`,
@@ -238,7 +259,7 @@ export const api = {
 
   usage: () => request<Usage>('/usage'),
 
-  snapshots: (deviceId?: string, limit = 200) =>
+  snapshots: (deviceId?: string, limit = 500) =>
     request<{ snapshots: Snapshot[] }>(
       `/snapshots?limit=${limit}${deviceId ? `&device_id=${encodeURIComponent(deviceId)}` : ''}`,
     ).then((r) => r.snapshots ?? []),
@@ -266,14 +287,11 @@ export const api = {
       `/snapshots/${encodeURIComponent(id)}/browse?children=1&prefix=${encodeURIComponent(
         prefix,
       )}&cursor=${encodeURIComponent(cursor)}&limit=${limit}`,
-    ).then((r) => {
-      const extra = r as { entries?: Entry[]; next_cursor?: string }
-      return {
-        entries: r.entries ?? extra.entries ?? [],
-        next_cursor: r.next_cursor ?? extra.next_cursor ?? '',
-        encrypted: r.encrypted,
-      }
-    }),
+    ).then((r) => ({
+      entries: r.entries ?? [],
+      next_cursor: r.next_cursor ?? '',
+      encrypted: r.encrypted,
+    })),
 
   fileVersions: (path: string, deviceId?: string) =>
     request<{ path: string; versions: FileVersion[] }>(
@@ -314,10 +332,20 @@ export async function downloadSnapshotFile(snapshotId: string, path: string): Pr
 
 /** fetchSnapshotFile loads file bytes for in-browser preview. */
 export async function fetchSnapshotFile(snapshotId: string, path: string): Promise<Blob> {
-  const response = await fetch(`${downloadUrl(snapshotId, path)}&inline=1`, { credentials: 'same-origin' })
+  const response = await fetchOrThrow(`${downloadUrl(snapshotId, path)}&inline=1`, 'Could not open file')
+  return response.blob()
+}
+
+async function fetchOrThrow(url: string, fallback: string): Promise<Response> {
+  let response: Response
+  try {
+    response = await fetch(url, { credentials: 'same-origin' })
+  } catch {
+    throw new ApiError('Could not reach the server. Check your connection and try again.', 0)
+  }
   if (!response.ok) {
     const text = await response.text()
-    let message = `Could not open file (${response.status})`
+    let message = `${fallback} (${response.status})`
     let code: string | undefined
     try {
       const body = JSON.parse(text) as { error?: string; code?: string }
@@ -326,9 +354,13 @@ export async function fetchSnapshotFile(snapshotId: string, path: string): Promi
     } catch {
       /* keep status message */
     }
+    if (response.status === 401 && code === 'invalid_token' && !redirectingToSignIn) {
+      redirectingToSignIn = true
+      window.location.assign(window.location.pathname + window.location.search)
+    }
     throw new ApiError(message, response.status, code)
   }
-  return response.blob()
+  return response
 }
 
 /** downloadSnapshotArchive fetches a folder ZIP with credentials. */
@@ -338,20 +370,7 @@ export async function downloadSnapshotArchive(snapshotId: string, prefix: string
 }
 
 async function saveDownload(url: string, filename: string): Promise<void> {
-  const response = await fetch(url, { credentials: 'same-origin' })
-  if (!response.ok) {
-    const text = await response.text()
-    let message = `Download failed (${response.status})`
-    let code: string | undefined
-    try {
-      const body = JSON.parse(text) as { error?: string; code?: string }
-      if (body.error) message = body.error
-      code = body.code
-    } catch {
-      /* keep status message */
-    }
-    throw new ApiError(message, response.status, code)
-  }
+  const response = await fetchOrThrow(url, 'Download failed')
   const blob = await response.blob()
   const objectUrl = URL.createObjectURL(blob)
   const link = document.createElement('a')
@@ -360,7 +379,8 @@ async function saveDownload(url: string, filename: string): Promise<void> {
   document.body.appendChild(link)
   link.click()
   link.remove()
-  URL.revokeObjectURL(objectUrl)
+  // Revoking immediately can cancel the download in some browsers.
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000)
 }
 
 function baseNameOf(path: string): string {

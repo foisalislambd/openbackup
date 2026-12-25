@@ -42,8 +42,10 @@ func (p *genericProbe) Battery() BatteryState {
 		// No internal battery: a Mac mini or Mac Pro is always on mains.
 		return BatteryState{Present: false, Charging: true, Percent: -1}
 	}
-	state.Charging = strings.Contains(text, "'AC Power'") ||
-		strings.Contains(text, "AC attached") || strings.Contains(text, "charging")
+	// "not charging" contains "charging"; test it first.
+	state.Charging = !strings.Contains(text, "not charging") &&
+		(strings.Contains(text, "'AC Power'") || strings.Contains(text, "AC attached") ||
+			strings.Contains(text, "charging"))
 	if idx := strings.Index(text, "%"); idx > 0 {
 		start := idx - 1
 		for start > 0 && text[start-1] >= '0' && text[start-1] <= '9' {

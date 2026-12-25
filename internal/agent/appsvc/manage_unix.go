@@ -150,7 +150,13 @@ func Install(opt Options) error {
 	if err := svc.Install(); err != nil {
 		return fmt.Errorf("%w%s", err, privilegeHint(err))
 	}
+	if AgentRunning() {
+		return nil
+	}
 	if err := svc.Start(); err != nil {
+		if AgentRunning() {
+			return nil
+		}
 		return fmt.Errorf("%w: %v\nStart it from the OpenBackup app, or run: openbackup service start",
 			ErrInstalledNotStarted, err)
 	}
@@ -196,7 +202,8 @@ func Restart(opt Options) error {
 	return WaitUntilRunning(20 * time.Second)
 }
 
-// Uninstall removes the service registration.
+// Uninstall removes the service registration and any login autostart entry,
+// so nothing is left behind to relaunch the agent.
 func Uninstall(opt Options) error {
 	svc, err := newUnixService(opt)
 	if err != nil {
@@ -206,7 +213,7 @@ func Uninstall(opt Options) error {
 	if err := svc.Uninstall(); err != nil {
 		return fmt.Errorf("%w%s", err, privilegeHint(err))
 	}
-	return nil
+	return DisableLoginAutostart()
 }
 
 // RemoveLegacyRegistration drops an old kardianos user service so login does not

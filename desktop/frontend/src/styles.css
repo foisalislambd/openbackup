@@ -24,6 +24,7 @@
 }
 
 :root {
+  color-scheme: light;
   /* Scrollbar tokens live here rather than in @theme: they are only ever used by
      the rules below, and there is no point generating utility classes for them. */
   --scrollbar-size: 12px;
@@ -36,6 +37,7 @@
 /* .dark is set from the theme toggle (and from the system preference before
    anyone chooses). Tokens live on :root so utilities like bg-surface update. */
 :root.dark {
+  color-scheme: dark;
   --scrollbar-thumb: rgb(255 255 255 / 0.18);
   --scrollbar-thumb-hover: rgb(255 255 255 / 0.32);
 

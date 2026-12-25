@@ -6,6 +6,7 @@ import (
 	"context"
 	"log/slog"
 	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/foisalislambd/openbackup/internal/bufpool"
@@ -33,6 +34,10 @@ type Runner struct {
 	db    *store.DB
 	blobs store.Blobs
 	log   *slog.Logger
+	// mu serialises passes and integrity checks: retention, GC and orphan
+	// deletion racing each other (hourly loop vs a manual trigger) could
+	// delete blobs another pass is verifying or about to reference.
+	mu sync.Mutex
 }
 
 // New builds a Runner.
@@ -51,6 +56,7 @@ type Report struct {
 	FreedBytes        int64         `json:"freed_bytes"`
 	PrunedEvents      int64         `json:"pruned_events"`
 	ExpiredSessions   int64         `json:"expired_sessions"`
+	PrunedFailed      int64         `json:"pruned_failed_snapshots"`
 	ExpiredJoinTokens int64         `json:"expired_join_tokens"`
 	CheckedChunks     int           `json:"checked_chunks"`
 	FailedChunks      int           `json:"failed_chunks"`
@@ -70,7 +76,13 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 // A handful of deleted rows is cheaper to leave for SQLite than to vacuum.
 const vacuumMinFree int64 = 64 << 20
 
+// failedSnapshotRetention is how long a failed snapshot stays visible for
+// diagnosis before its rows (which pin chunks against GC) are removed.
+const failedSnapshotRetention = 30 * 24 * time.Hour
+
 func (r *Runner) run(ctx context.Context, verify bool) (Report, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	start := time.Now()
 	var report Report
 
@@ -85,6 +97,12 @@ func (r *Runner) run(ctx context.Context, verify bool) (Report, error) {
 		return report, err
 	}
 	report.ExpiredSnapshots = expired
+
+	if n, err := r.db.DeleteFailedSnapshotsOlderThan(ctx, failedSnapshotRetention); err == nil {
+		report.PrunedFailed = n
+	} else {
+		r.log.Warn("prune failed snapshots", "error", err)
+	}
 
 	deleted, freed, err := r.collectGarbage(ctx)
 	if err != nil {
@@ -209,7 +227,7 @@ func (r *Runner) applyRetention(ctx context.Context) (int, error) {
 		if ctx.Err() != nil {
 			return deleted, ctx.Err()
 		}
-		n, err := r.db.DeleteSnapshotCascade(ctx, row.ID)
+		n, err := r.db.DeleteExpiredSnapshotCascade(ctx, row.ID)
 		if err != nil {
 			r.log.Error("delete expired snapshot", "snapshot", row.ID, "error", err)
 			continue
@@ -224,12 +242,15 @@ func (r *Runner) applyRetention(ctx context.Context) (int, error) {
 
 // collectGarbage deletes blobs that no snapshot references any more.
 //
-// Each digest is claimed inside a write transaction that rechecks references
-// and deletes the blob before committing. A snapshot that gains the chunk
-// after the candidate list was built keeps both the row and the blob. A crash
-// after the blob delete but before commit restores the row; the next pass
-// deletes the already-missing blob (Delete is idempotent) and commits.
+// Digests are claimed in batches inside one write transaction that rechecks
+// references and deletes the blobs before committing, so each pack is
+// compacted once per batch instead of once per chunk. A snapshot that gains
+// a chunk after the candidate list was built keeps both the row and the
+// blob. A crash after the blob deletes but before commit restores the rows;
+// the next pass deletes the already-missing blobs (Delete is idempotent)
+// and commits.
 func (r *Runner) collectGarbage(ctx context.Context) (deleted int, freed int64, err error) {
+	const claimBatch = 256
 	for {
 		chunks, err := r.db.UnreferencedChunks(ctx, gcBatchSize)
 		if err != nil {
@@ -239,27 +260,47 @@ func (r *Runner) collectGarbage(ctx context.Context) (deleted int, freed int64, 
 			return deleted, freed, nil
 		}
 		passDeleted := 0
-		for _, chunk := range chunks {
+		for start := 0; start < len(chunks); start += claimBatch {
 			if ctx.Err() != nil {
 				return deleted, freed, ctx.Err()
 			}
-			claimed, err := r.db.ClaimUnreferencedChunk(ctx, chunk.Digest, func() error {
-				return r.blobs.Delete(ctx, chunk.Digest)
+			batch := chunks[start:min(start+claimBatch, len(chunks))]
+			sizes := make(map[string]int64, len(batch))
+			digests := make([]string, len(batch))
+			for i, chunk := range batch {
+				digests[i] = chunk.Digest
+				sizes[chunk.Digest] = chunk.StoredBytes
+			}
+			claimed, err := r.db.ClaimUnreferencedChunks(ctx, digests, func(claimed []string) error {
+				if deleter, ok := r.blobs.(interface {
+					DeleteMany(context.Context, []string) error
+				}); ok {
+					return deleter.DeleteMany(ctx, claimed)
+				}
+				for _, digest := range claimed {
+					if err := r.blobs.Delete(ctx, digest); err != nil {
+						return err
+					}
+				}
+				return nil
 			})
 			if err != nil {
-				r.log.Error("delete unreferenced chunk", "digest", chunk.Digest, "error", err)
+				r.log.Error("delete unreferenced chunks", "count", len(batch), "error", err)
 				continue
 			}
-			if !claimed {
-				continue
+			for _, digest := range claimed {
+				passDeleted++
+				deleted++
+				freed += sizes[digest]
 			}
-			passDeleted++
-			deleted++
-			freed += chunk.StoredBytes
 		}
-		if passDeleted == 0 && len(chunks) >= gcBatchSize {
-			r.log.Warn("garbage collection made no progress; stopping this pass",
-				"blocked_chunks", len(chunks))
+		if passDeleted == 0 {
+			// Every candidate was re-referenced or failed to delete; trying
+			// the same list again in this pass would spin.
+			if len(chunks) >= gcBatchSize {
+				r.log.Warn("garbage collection made no progress; stopping this pass",
+					"blocked_chunks", len(chunks))
+			}
 			return deleted, freed, nil
 		}
 		if len(chunks) < gcBatchSize {
@@ -273,39 +314,68 @@ type CheckResult struct {
 	// MissingBlobs are chunks the database knows about but storage does not.
 	// Any non-zero value means some restores would fail.
 	MissingBlobs []string `json:"missing_blobs"`
-	// OrphanBlobs are stored objects with no metadata row, usually the result of
-	// a crash between the two writes. They are safe to delete.
+	// OrphanBlobs are stored objects nothing references, usually the result of
+	// a crash between the two writes. They are safe to delete once old enough
+	// that no upload can still be in flight (see OrphansDeferred).
 	OrphanBlobs []string `json:"orphan_blobs"`
+	// OrphansDeferred counts orphans too young to delete safely.
+	OrphansDeferred int `json:"orphans_deferred"`
 	// UnrestorableSnapshots reference at least one missing chunk.
 	UnrestorableSnapshots []string      `json:"unrestorable_snapshots"`
 	ScannedBlobs          int64         `json:"scanned_blobs"`
 	Duration              time.Duration `json:"duration"`
 }
 
+// orphanGrace is how old an unreferenced blob must be before check --fix
+// deletes it. A blob whose upload finished seconds ago may not have its
+// metadata row yet; deleting it would turn a live backup into a dangling
+// reference.
+const orphanGrace = 15 * time.Minute
+
 // Check verifies that metadata and storage agree.
 //
 // A backup system that has never been verified is a hope, not a backup, so this
 // runs from the CLI ('openbackup-server check') and can be scheduled.
 func (r *Runner) Check(ctx context.Context, deleteOrphans bool) (CheckResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	start := time.Now()
 	var result CheckResult
 
-	// Storage to database: find objects nothing references.
-	err := r.blobs.Walk(ctx, func(digest string, size int64) error {
+	// Storage to database: find objects nothing references. A digest counts
+	// as referenced if a chunk row, a snapshot, or an account knows it —
+	// deleting a snapshot-referenced blob whose chunk row was lost would
+	// destroy the only copy.
+	err := r.blobs.Walk(ctx, func(digest string, size int64, modTime time.Time) error {
 		result.ScannedBlobs++
 		known, err := r.db.IsChunkKnown(ctx, digest)
 		if err != nil {
 			return err
 		}
-		if !known {
-			if len(result.OrphanBlobs) < 1000 {
-				result.OrphanBlobs = append(result.OrphanBlobs, digest)
-			}
-			if deleteOrphans {
-				if err := r.blobs.Delete(ctx, digest); err != nil {
-					r.log.Error("delete orphan blob", "digest", digest, "error", err)
-				}
-			}
+		if known {
+			return nil
+		}
+		if len(result.OrphanBlobs) < 1000 {
+			result.OrphanBlobs = append(result.OrphanBlobs, digest)
+		}
+		if !deleteOrphans {
+			return nil
+		}
+		if modTime.IsZero() || time.Since(modTime) < orphanGrace {
+			result.OrphansDeferred++
+			return nil
+		}
+		// Re-check immediately before deleting: an upload may have
+		// registered the chunk since the walk reached it.
+		known, err = r.db.IsChunkKnown(ctx, digest)
+		if err != nil {
+			return err
+		}
+		if known {
+			return nil
+		}
+		if err := r.blobs.Delete(ctx, digest); err != nil {
+			r.log.Error("delete orphan blob", "digest", digest, "error", err)
 		}
 		return nil
 	})
@@ -313,31 +383,31 @@ func (r *Runner) Check(ctx context.Context, deleteOrphans bool) (CheckResult, er
 		return result, err
 	}
 
-	// Database to storage: find chunks whose data is gone, and the snapshots
-	// that would fail to restore because of them.
-	snapshots, err := r.db.SnapshotsForRetention(ctx)
+	// Database to storage: every chunk row must have a blob. Checking only
+	// that snapshot references have chunk rows (the old behaviour) misses
+	// exactly the failure that matters — row present, blob gone.
+	var missing []string
+	err = r.db.IterateChunks(ctx, func(digest string) error {
+		// Has is a pack-map lookup or a stat; using it instead of remembering
+		// every walked digest keeps check memory flat on a large repository.
+		if _, ok := r.blobs.Has(ctx, digest); ok {
+			return nil
+		}
+		missing = append(missing, digest)
+		if len(result.MissingBlobs) < 1000 {
+			result.MissingBlobs = append(result.MissingBlobs, digest)
+		}
+		return nil
+	})
 	if err != nil {
 		return result, err
 	}
-	seen := make(map[string]struct{}, len(snapshots))
-	for _, snap := range snapshots {
-		missing, err := r.db.MissingSnapshotChunks(ctx, snap.ID, 5)
+	if len(missing) > 0 {
+		unrestorable, err := r.db.SnapshotsReferencingDigests(ctx, missing)
 		if err != nil {
 			return result, err
 		}
-		if len(missing) == 0 {
-			continue
-		}
-		result.UnrestorableSnapshots = append(result.UnrestorableSnapshots, snap.ID)
-		for _, digest := range missing {
-			if _, dup := seen[digest]; dup {
-				continue
-			}
-			seen[digest] = struct{}{}
-			if len(result.MissingBlobs) < 1000 {
-				result.MissingBlobs = append(result.MissingBlobs, digest)
-			}
-		}
+		result.UnrestorableSnapshots = unrestorable
 	}
 
 	result.Duration = time.Since(start)

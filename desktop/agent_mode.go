@@ -35,7 +35,10 @@ func agentMode(args []string) bool {
 // runAgentMode handles service/run without starting the GUI.
 func runAgentMode(args []string) error {
 	// Allow --config anywhere after the command, matching the CLI.
-	rest, cfgPath := extractConfigFlag(args[1:])
+	rest, cfgPath, err := extractConfigFlag(args[1:])
+	if err != nil {
+		return err
+	}
 	opt := appsvc.Options{ConfigPath: cfgPath}
 
 	switch args[0] {
@@ -56,6 +59,9 @@ func runDesktopService(args []string, opt appsvc.Options) error {
 	fs := flag.NewFlagSet("service", flag.ContinueOnError)
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
 	}
 
 	switch action {
@@ -96,6 +102,9 @@ func runDesktopForeground(args []string, cfgPath string) error {
 	once := fs.Bool("once", false, "run a single backup and exit")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
 	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -143,20 +152,29 @@ func runDesktopForeground(args []string, cfgPath string) error {
 	return eng.Run(ctx)
 }
 
-// extractConfigFlag pulls --config from args the way the CLI does.
-func extractConfigFlag(args []string) (rest []string, configPath string) {
+// extractConfigFlag pulls --config from args the way the CLI does. A
+// --config with no value is an error rather than a silent fall back to the
+// default configuration: `service install --config` must not register the
+// service against a different account than the one named.
+func extractConfigFlag(args []string) (rest []string, configPath string, err error) {
 	rest = make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
-		case a == "--config" && i+1 < len(args):
+		case a == "--config":
+			if i+1 >= len(args) {
+				return nil, "", errors.New("--config needs a path")
+			}
 			configPath = args[i+1]
 			i++
 		case strings.HasPrefix(a, "--config="):
 			configPath = strings.TrimPrefix(a, "--config=")
+			if configPath == "" {
+				return nil, "", errors.New("--config needs a path")
+			}
 		default:
 			rest = append(rest, a)
 		}
 	}
-	return rest, configPath
+	return rest, configPath, nil
 }

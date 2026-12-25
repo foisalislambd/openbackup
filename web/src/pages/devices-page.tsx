@@ -2,7 +2,7 @@
  * Devices is where a machine is added, and where the connection code appears.
  */
 
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api, type Device } from '@/lib/api'
 import { bytes, count, formatVersion, platformLabel, relative, until } from '@/lib/format'
 import { useAction, useLoader } from '@/lib/use-loader'
@@ -18,6 +18,14 @@ export default function DevicesPage() {
   const { data: devices, error, loading, reload } = useLoader<Device[]>(() => api.devices(), { pollMs: 15000 })
   const invite = useAction()
   const [code, setCode] = useState<{ code: string; server_url: string; expires_at: string }>()
+  const [codeExpired, setCodeExpired] = useState(false)
+  useEffect(() => {
+    if (!code) return
+    const check = () => setCodeExpired(new Date(code.expires_at).getTime() <= Date.now())
+    check()
+    const timer = window.setInterval(check, 30_000)
+    return () => window.clearInterval(timer)
+  }, [code])
 
   return (
     <div className="space-y-5 sm:space-y-6">
@@ -41,7 +49,13 @@ export default function DevicesPage() {
         {code ? (
           <div className="space-y-4">
             <p className="text-sm text-gray-500">
-              Paste into the desktop app. Expires {until(code.expires_at)}.
+              {codeExpired ? (
+                <span className="font-semibold text-error-600 dark:text-error-500">
+                  This code has expired — create a new one.
+                </span>
+              ) : (
+                <>Paste into the desktop app. Expires {until(code.expires_at)}.</>
+              )}
             </p>
             <CopyRow label="Connection code" action="Copy code" text={code.code} emphasize />
             <CopyRow label="Server address" action="Copy address" text={code.server_url} />
@@ -91,11 +105,14 @@ function DeviceRow({ device, onChanged }: { device: Device; onChanged: () => voi
               className="flex flex-wrap items-center gap-2"
               onSubmit={(event) => {
                 event.preventDefault()
+                const trimmed = name.trim()
+                if (!trimmed || busy) return
                 void run(
                   'rename',
                   async () => {
-                    await api.renameDevice(device.id, name)
+                    await api.renameDevice(device.id, trimmed)
                     setRenaming(false)
+                    toast.push('Device renamed')
                   },
                   onChanged,
                 )
@@ -104,12 +121,31 @@ function DeviceRow({ device, onChanged }: { device: Device; onChanged: () => voi
               <input
                 className={`${inputClass} mt-0 w-full max-w-xs sm:w-48`}
                 value={name}
+                maxLength={80}
+                autoFocus
+                aria-label="Device name"
                 onChange={(e) => setName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setName(device.name)
+                    setRenaming(false)
+                  }
+                }}
               />
-              <Button type="submit" variant="primary" disabled={busy === 'rename'}>
-                Save
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={busy === 'rename' || !name.trim() || name.trim() === device.name}
+              >
+                {busy === 'rename' ? 'Saving…' : 'Save'}
               </Button>
-              <Button variant="ghost" onClick={() => setRenaming(false)}>
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  setName(device.name)
+                  setRenaming(false)
+                }}
+              >
                 Cancel
               </Button>
             </form>
@@ -133,7 +169,11 @@ function DeviceRow({ device, onChanged }: { device: Device; onChanged: () => voi
           </div>
           <DeviceProgress device={device} />
           {device.last_error && <div className="mt-1 text-xs text-error-500">{device.last_error}</div>}
-          {error && <div className="mt-1 text-xs text-error-500">{error}</div>}
+          {error && (
+            <div role="alert" className="mt-1 text-xs text-error-600 dark:text-error-500">
+              {error}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 sm:justify-end">
@@ -168,7 +208,13 @@ function DeviceRow({ device, onChanged }: { device: Device; onChanged: () => voi
               Pause
             </Button>
           )}
-          <Button onClick={() => setRenaming(true)} variant="ghost">
+          <Button
+            onClick={() => {
+              setName(device.name)
+              setRenaming(true)
+            }}
+            variant="ghost"
+          >
             Rename
           </Button>
           <Button
@@ -182,7 +228,10 @@ function DeviceRow({ device, onChanged }: { device: Device; onChanged: () => voi
               ) {
                 return
               }
-              void run('remove', () => api.removeDevice(device.id), onChanged)
+              void run('remove', () => api.removeDevice(device.id), () => {
+                toast.push(`${device.name} removed`)
+                onChanged()
+              })
             }}
           >
             Remove
@@ -225,13 +274,15 @@ function CopyRow({
 }) {
   const [copied, setCopied] = useState(false)
   const [failed, setFailed] = useState(false)
+  const timer = useRef<number | undefined>(undefined)
+  useEffect(() => () => window.clearTimeout(timer.current), [])
   // Plain-HTTP deployments (http://192.168.x.x on a LAN) have no clipboard
   // API, so failure is normal there and needs an honest fallback.
   const copy = () => {
     const mark = () => {
       setCopied(true)
       setFailed(false)
-      setTimeout(() => setCopied(false), 2000)
+      timer.current = window.setTimeout(() => setCopied(false), 2000)
     }
     if (navigator.clipboard?.writeText) {
       navigator.clipboard.writeText(text).then(mark, () => (fallbackCopy(text) ? mark() : setFailed(true)))
@@ -268,9 +319,13 @@ function CopyRow({
           {copied ? 'Copied' : action}
         </Button>
       </div>
-      {failed && (
-        <p className="mt-1 text-xs text-error-600">Copy failed — select the text manually</p>
-      )}
+      <span aria-live="polite">
+        {failed && (
+          <p className="mt-1 text-xs text-error-600 dark:text-error-500">
+            Copy failed — select the text manually
+          </p>
+        )}
+      </span>
     </div>
   )
 }

@@ -93,9 +93,28 @@ func parseNumeric(s string) (int, error) {
 		if c < '0' || c > '9' {
 			return 0, fmt.Errorf("invalid numeric identifier %q", s)
 		}
+		// Reject overflow instead of wrapping: a wrapped (negative) major
+		// version compares as older than everything, which would make the
+		// release logic skip or publish the wrong thing.
+		if n > (1<<31-1-int(c-'0'))/10 {
+			return 0, fmt.Errorf("numeric identifier %q is too large", s)
+		}
 		n = n*10 + int(c-'0')
 	}
 	return n, nil
+}
+
+// isNumericIdent reports whether s is a non-empty all-digit identifier.
+func isNumericIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func validatePreIdent(s string) error {
@@ -204,14 +223,22 @@ func cmpInt(a, b int) int {
 }
 
 func cmpIdent(a, b string) int {
-	an, aErr := parseNumeric(a)
-	bn, bErr := parseNumeric(b)
+	aNum, bNum := isNumericIdent(a), isNumericIdent(b)
 	switch {
-	case aErr == nil && bErr == nil:
-		return cmpInt(an, bn)
-	case aErr == nil:
+	case aNum && bNum:
+		// Compare as integers without parsing: prerelease numbers have no
+		// length limit in semver, and an overflowing parse would silently
+		// demote a huge numeric identifier to alphanumeric ordering.
+		// Leading zeros are invalid in numeric identifiers, but strip them
+		// anyway so a hand-built SemVer still compares sanely.
+		a, b = strings.TrimLeft(a, "0"), strings.TrimLeft(b, "0")
+		if len(a) != len(b) {
+			return cmpInt(len(a), len(b))
+		}
+		return strings.Compare(a, b)
+	case aNum:
 		return -1
-	case bErr == nil:
+	case bNum:
 		return 1
 	default:
 		return strings.Compare(a, b)

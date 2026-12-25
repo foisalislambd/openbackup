@@ -91,15 +91,17 @@ cannot create a half-protected state.
 - The master key is 32 bytes from the operating system's random source. The
   recovery code is that key in a transcribable alphabet with a checksum, so a
   mistyped code is rejected rather than silently producing wrong data.
-- Per-chunk keys are derived with **Argon2id**, which makes a guess at the key
-  expensive rather than instant.
+- A passphrase never encrypts chunks directly. **Argon2id** stretches it into a
+  key-encryption key that wraps the random master key, which makes guessing the
+  passphrase expensive rather than instant. Per-chunk subkeys and nonces are
+  derived from the master key with BLAKE3 key derivation.
 - Chunks are encrypted with **XChaCha20-Poly1305**: authenticated, so tampering is
   detected on restore rather than producing garbage.
-- The nonce is derived from the chunk's content hash rather than being random.
-  That is what keeps deduplication working — the same block encrypts to the same
-  ciphertext, so it is still stored once — and it is safe here because the key is
-  fixed and the content determines the nonce, so a nonce is never reused with
-  different plaintext.
+- The nonce is derived from the exact bytes being encrypted rather than being
+  random. That is what keeps deduplication working — the same block encrypts to
+  the same ciphertext, so it is still stored once — and it is safe here because
+  identical nonce always means identical plaintext, so a nonce is never reused
+  with different plaintext.
 - `KeyID` is a public identifier for the key. It is stored with each snapshot so a
   restore can tell you "this backup needs a different key" instead of failing with
   a decryption error.

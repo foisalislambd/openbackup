@@ -118,7 +118,7 @@ A complete file, with defaults shown:
     "read_bytes_per_sec": 0,
     "max_cpu_percent": 70,
     "agent_cpu_percent": 0,
-    "memory_limit_bytes": 0,
+    "memory_limit_bytes": 134217728,
     "priority": "background",
     "pause_on_metered": true,
     "pause_on_battery": false,
@@ -128,9 +128,9 @@ A complete file, with defaults shown:
   },
 
   "schedule": {
-    "full_scan_interval": "12h",
-    "debounce": "15s",
-    "heartbeat_interval": "1m",
+    "full_scan_interval": 43200000000000,
+    "debounce": 15000000000,
+    "heartbeat_interval": 60000000000,
     "max_delta_chain_length": 24
   },
 
@@ -167,7 +167,11 @@ A complete file, with defaults shown:
   `normal`. `pause_on_battery` is off by default
   because many laptops are never plugged in, and refusing to back one up would be
   a silent failure; `min_battery_percent` is the floor that applies regardless.
-- **`schedule.debounce`** is the wait after a file stops changing.
+- **`schedule` durations are nanoseconds** in the JSON file (Go's
+  `time.Duration` encoding): 43200000000000 is 12 hours, 15000000000 is
+  15 seconds. Writing `"12h"` makes the file unparseable. Zero or negative
+  values are replaced with the defaults on load.
+  **`schedule.debounce`** is the wait after a file stops changing.
   `full_scan_interval` is the safety net for changes the watcher missed.
   `max_delta_chain_length` forces a full backup after that many deltas, so a
   restore never walks an unbounded chain.

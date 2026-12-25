@@ -77,8 +77,14 @@ export function Health({ status }: { status: Overview }) {
         description="The agent's log has the detail, and it is the most useful thing to attach to a bug report."
       >
         <div className="flex flex-wrap gap-2">
-          <Button onClick={() => action.run(api.openLogFolder)}>Open log folder</Button>
-          <Button onClick={() => action.run(api.backupNow)} disabled={!status.agent_running}>
+          <Button disabled={action.busy} onClick={() => action.run(api.openLogFolder)}>
+            Open log folder
+          </Button>
+          <Button
+            busy={action.busy}
+            onClick={() => action.run(api.backupNow)}
+            disabled={!status.agent_running}
+          >
             Force a backup now
           </Button>
           {!status.agent_running && (

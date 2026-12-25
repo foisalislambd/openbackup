@@ -40,7 +40,13 @@ func (g *Governor) Pace(ctx context.Context) error {
 	if used <= budget {
 		return nil
 	}
-	timer := time.NewTimer(used - budget)
+	// Sleep long enough that used/(wall+sleep) == limit/100. Sleeping only
+	// used-budget would leave the process at roughly half the excess rate.
+	sleep := time.Duration(float64(used)*100/limit) - wall
+	if sleep > 30*time.Second {
+		sleep = 30 * time.Second
+	}
+	timer := time.NewTimer(sleep)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -54,7 +60,11 @@ func (g *Governor) Pace(ctx context.Context) error {
 // existing limit alone. The Go runtime already honours the GOMEMLIMIT
 // environment variable; this is the configuration-file equivalent.
 func ApplyMemoryLimit(bytes int64) {
-	if bytes <= 0 {
+	if bytes == 0 {
+		return
+	}
+	if bytes < 0 {
+		debug.SetMemoryLimit(1 << 62) // documented "unlimited"
 		return
 	}
 	debug.SetMemoryLimit(bytes)

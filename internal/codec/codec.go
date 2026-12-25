@@ -16,15 +16,18 @@
 package codec
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/crypto/chacha20poly1305"
 
 	"github.com/foisalislambd/openbackup/internal/bufpool"
+	"github.com/foisalislambd/openbackup/internal/hash"
 )
 
 const formatVersion = 1
@@ -54,9 +57,15 @@ type Codec struct {
 	key   *Key
 	level zstd.EncoderLevel
 
-	mu    sync.Mutex
-	spare []*EncodeSlot
-	live  []*zstd.Encoder
+	mu     sync.Mutex
+	spare  []*EncodeSlot
+	live   []*zstd.Encoder
+	closed bool
+	// decPool holds streaming decoders for blobs whose zstd frame does not
+	// declare its content size; those must be decoded with an output cap
+	// instead of DecodeAll, which would allocate the full expansion of a
+	// hostile blob before any length check could run.
+	decPool sync.Pool
 }
 
 // EncodeSlot is one worker's encoder and reusable output buffers. EncodeAll
@@ -88,6 +97,12 @@ func New(opts Options) (*Codec, error) {
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 1
 	}
+	if opts.Concurrency > 64 {
+		return nil, fmt.Errorf("codec: concurrency %d is unreasonably large", opts.Concurrency)
+	}
+	if opts.Level < zstd.SpeedFastest || opts.Level > zstd.SpeedBestCompression {
+		return nil, fmt.Errorf("codec: invalid zstd level %d", opts.Level)
+	}
 	enc, err := zstd.NewWriter(nil,
 		zstd.WithEncoderLevel(opts.Level),
 		zstd.WithEncoderConcurrency(opts.Concurrency),
@@ -105,16 +120,43 @@ func New(opts Options) (*Codec, error) {
 		enc.Close()
 		return nil, err
 	}
-	return &Codec{enc: enc, dec: dec, key: opts.Key, level: opts.Level}, nil
+	c := &Codec{enc: enc, dec: dec, key: opts.Key, level: opts.Level}
+	c.decPool.New = func() any {
+		d, err := zstd.NewReader(nil,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderMaxMemory(64<<20),
+		)
+		if err != nil {
+			return nil
+		}
+		return d
+	}
+	return c, nil
 }
 
-// Close releases the Zstd resources.
+// Close releases the Zstd resources. It is idempotent. Encode and Decode
+// after Close return an error rather than touching closed encoders; slots
+// still held by callers must not be used after Close.
 func (c *Codec) Close() {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
 	live := c.live
+	spare := c.spare
 	c.live = nil
 	c.spare = nil
 	c.mu.Unlock()
+	for _, slot := range spare {
+		if slot.buf != nil {
+			bufpool.Put(slot.buf[:0])
+		}
+		if slot.scratch != nil {
+			bufpool.Put(slot.scratch[:0])
+		}
+	}
 	c.enc.Close()
 	c.dec.Close()
 	for _, enc := range live {
@@ -122,14 +164,25 @@ func (c *Codec) Close() {
 	}
 }
 
+func (c *Codec) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
 // Encode packs plain into a blob.
 //
-// plainDigest is the BLAKE3 digest of plain. It is used to derive a
-// deterministic nonce so that identical plaintext always produces identical
-// ciphertext, which is what allows deduplication to keep working with
-// encryption enabled. The trade-off is that an attacker holding the same key
-// can confirm whether a guessed chunk exists; since the key never leaves the
-// user's devices, that is an acceptable price for cross-device dedup.
+// plainDigest is the BLAKE3 digest of plain and must match it: the digest is
+// the chunk's content address, so encoding under a wrong digest would store
+// the blob where restore can never verify it. The encryption nonce is derived
+// from the exact payload bytes that are sealed (see Key.nonceForPayload), so
+// identical payloads produce identical ciphertext and deduplication keeps
+// working, while a payload that differs for any reason — a different
+// compression level, a zstd upgrade, compressed vs verbatim storage — can
+// never reuse a nonce with different plaintext. The trade-off of convergent
+// encryption is that anyone holding the key can confirm whether a guessed
+// chunk exists; since the key never leaves the user's devices, that is an
+// acceptable price for cross-device dedup.
 func (c *Codec) Encode(plain []byte, plainDigest string) ([]byte, error) {
 	slot := c.acquire()
 	defer c.release(slot)
@@ -181,10 +234,28 @@ func (c *Codec) acquire() *EncodeSlot {
 }
 
 func (c *Codec) release(slot *EncodeSlot) {
-	if slot == nil || slot.enc == c.enc {
+	if slot == nil {
+		return
+	}
+	if slot.enc == c.enc {
+		// Shared-encoder fallback slot: its buffers are not pooled with the
+		// slot, so return them instead of dropping them on the floor.
+		if slot.buf != nil {
+			bufpool.Put(slot.buf[:0])
+			slot.buf = nil
+		}
+		if slot.scratch != nil {
+			bufpool.Put(slot.scratch[:0])
+			slot.scratch = nil
+		}
 		return
 	}
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		c.discard(slot)
+		return
+	}
 	if len(c.spare) < 2 {
 		c.spare = append(c.spare, slot)
 		c.mu.Unlock()
@@ -232,6 +303,18 @@ func (c *Codec) Trim() {
 }
 
 func (c *Codec) encode(slot *EncodeSlot, plain []byte, plainDigest string) ([]byte, error) {
+	if c.isClosed() {
+		return nil, errors.New("codec: codec is closed")
+	}
+	if len(plain) > maxPlaintextLen {
+		return nil, fmt.Errorf("codec: plaintext of %d bytes exceeds the %d byte limit Decode enforces", len(plain), maxPlaintextLen)
+	}
+	if err := hash.Validate(plainDigest); err != nil {
+		return nil, err
+	}
+	if hash.Sum(plain) != plainDigest {
+		return nil, errors.New("codec: plainDigest does not match the plaintext")
+	}
 	hdrLen := 2 + uvarintLen(uint64(len(plain)))
 	encrypted := c.key != nil
 	if encrypted {
@@ -297,7 +380,7 @@ func (c *Codec) encode(slot *EncodeSlot, plain []byte, plainDigest string) ([]by
 	if err != nil {
 		return nil, err
 	}
-	nonce, err := c.key.Nonce(plainDigest)
+	nonce, err := c.key.nonceForPayload(flags, uint64(len(plain)), payload)
 	if err != nil {
 		return nil, err
 	}
@@ -332,6 +415,9 @@ func writtenInPlace(dst []byte, hdrLen int, compressed []byte) bool {
 
 // Decode unpacks a blob produced by Encode.
 func (c *Codec) Decode(blob []byte) ([]byte, error) {
+	if c.isClosed() {
+		return nil, errors.New("codec: codec is closed")
+	}
 	if len(blob) < 3 {
 		return nil, ErrMalformed
 	}
@@ -339,8 +425,11 @@ func (c *Codec) Decode(blob []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %d", ErrUnknownVersion, blob[0])
 	}
 	flags := blob[1]
+	if flags&^(flagCompressed|flagEncrypted) != 0 {
+		return nil, fmt.Errorf("%w: unknown flag bits %#x", ErrMalformed, flags)
+	}
 	plainLen, n := binary.Uvarint(blob[2:])
-	if n <= 0 {
+	if n <= 0 || uvarintLen(plainLen) != n {
 		return nil, ErrMalformed
 	}
 	if plainLen > maxPlaintextLen {
@@ -374,11 +463,14 @@ func (c *Codec) Decode(blob []byte) ([]byte, error) {
 		if uint64(len(rest)) != plainLen {
 			return nil, ErrMalformed
 		}
-		return rest, nil
+		// Copy: returning a slice of the caller's blob would let later
+		// mutation of the blob corrupt the "decoded" plaintext (and vice
+		// versa), unlike every other Decode path which returns fresh memory.
+		return append([]byte(nil), rest...), nil
 	}
-	out, err := c.dec.DecodeAll(rest, make([]byte, 0, plainLen))
+	out, err := c.decompress(rest, plainLen)
 	if err != nil {
-		return nil, fmt.Errorf("codec: decompress: %w", err)
+		return nil, err
 	}
 	if uint64(len(out)) != plainLen {
 		return nil, ErrMalformed
@@ -386,9 +478,46 @@ func (c *Codec) Decode(blob []byte) ([]byte, error) {
 	return out, nil
 }
 
+// decompress expands a zstd payload that must produce exactly plainLen bytes.
+// When the frame declares its content size and it matches, DecodeAll is safe:
+// the decoder itself bounds the output by the declared size. A frame without
+// a declared size is decoded as a stream capped at plainLen+1, so a small
+// hostile blob cannot expand into gigabytes of allocation before the length
+// check runs (a decompression bomb).
+func (c *Codec) decompress(rest []byte, plainLen uint64) ([]byte, error) {
+	var hdr zstd.Header
+	if err := hdr.Decode(rest); err == nil && hdr.HasFCS {
+		if hdr.FrameContentSize != plainLen {
+			return nil, ErrMalformed
+		}
+		out, err := c.dec.DecodeAll(rest, make([]byte, 0, plainLen))
+		if err != nil {
+			return nil, fmt.Errorf("codec: decompress: %w", err)
+		}
+		return out, nil
+	}
+	v := c.decPool.Get()
+	if v == nil {
+		return nil, errors.New("codec: could not create a zstd decoder")
+	}
+	dec := v.(*zstd.Decoder)
+	defer c.decPool.Put(dec)
+	if err := dec.Reset(bytes.NewReader(rest)); err != nil {
+		return nil, fmt.Errorf("codec: decompress: %w", err)
+	}
+	out, err := io.ReadAll(io.LimitReader(dec, int64(plainLen)+1))
+	if err != nil {
+		return nil, fmt.Errorf("codec: decompress: %w", err)
+	}
+	if uint64(len(out)) > plainLen {
+		return nil, ErrMalformed
+	}
+	return out, nil
+}
+
 // IsEncrypted reports whether a stored blob is sealed, without needing a key.
 func IsEncrypted(blob []byte) bool {
-	return len(blob) >= 2 && blob[1]&flagEncrypted != 0
+	return len(blob) >= 2 && blob[0] == formatVersion && blob[1]&flagEncrypted != 0
 }
 
 // DeclaredPlainLen reads the plaintext size a blob header claims. Decode
@@ -401,8 +530,11 @@ func DeclaredPlainLen(blob []byte) (uint64, error) {
 	if blob[0] != formatVersion {
 		return 0, fmt.Errorf("%w: %d", ErrUnknownVersion, blob[0])
 	}
+	if blob[1]&^(flagCompressed|flagEncrypted) != 0 {
+		return 0, fmt.Errorf("%w: unknown flag bits %#x", ErrMalformed, blob[1])
+	}
 	plainLen, n := binary.Uvarint(blob[2:])
-	if n <= 0 {
+	if n <= 0 || uvarintLen(plainLen) != n {
 		return 0, ErrMalformed
 	}
 	if plainLen > maxPlaintextLen {
