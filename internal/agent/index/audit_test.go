@@ -35,3 +35,21 @@ func TestPathsUnderIsCaseSensitive(t *testing.T) {
 		t.Fatal("identical mtime treated as changed")
 	}
 }
+
+// A Windows drive path must become file:///C:/... — escaping it whole
+// (file:C%3A%5C...) makes SQLite reject the DSN, which broke every agent
+// backup on Windows.
+func TestSQLiteFileDSNWindowsDrivePath(t *testing.T) {
+	got := sqliteFileDSN(`C:\Users\me\state dir\index.db`, "_pragma=journal_mode(WAL)")
+	// On Unix the backslashes are filename characters, so only assert the
+	// drive-letter shape when the separator conversion applies.
+	if filepath.Separator == '\\' {
+		want := "file:///C:/Users/me/state%20dir/index.db?_pragma=journal_mode(WAL)"
+		if got != want {
+			t.Fatalf("sqliteFileDSN = %q, want %q", got, want)
+		}
+	}
+	if got := sqliteFileDSN("/tmp/a?b#c/index.db", "x=1"); got != "file:///tmp/a%3Fb%23c/index.db?x=1" {
+		t.Fatalf("sqliteFileDSN metacharacters = %q", got)
+	}
+}

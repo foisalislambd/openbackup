@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -349,7 +350,13 @@ func TestDeleteFailedSnapshotsOlderThan(t *testing.T) {
 // migrated by a newer server is refused.
 func TestOpenDBPathWithMetacharactersAndNewerSchema(t *testing.T) {
 	ctx := context.Background()
-	dir := filepath.Join(t.TempDir(), "data ?# dir")
+	// '?' is not a legal Windows filename character; '#' and '%' still
+	// exercise the DSN escaping there.
+	name := "data ?# dir"
+	if runtime.GOOS == "windows" {
+		name = "data #% dir"
+	}
+	dir := filepath.Join(t.TempDir(), name)
 	path := filepath.Join(dir, "openbackup.db")
 	db, err := OpenDB(ctx, path)
 	if err != nil {

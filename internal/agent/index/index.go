@@ -53,15 +53,19 @@ func Open(ctx context.Context, path string) (*Index, error) {
 	// synchronous(NORMAL) with WAL: the file list is a cache, but the meta
 	// table holds the delta-chain parent, and losing or corrupting that on a
 	// power cut can orphan a chain. OFF also risks database corruption.
-	// The path goes through url.URL so a state directory containing '?' or
-	// '#' cannot smuggle extra pragmas into the DSN.
-	dsnURL := url.URL{Scheme: "file", Path: path}
-	q := dsnURL.Query()
+	// Escape each path segment so a state directory containing '?' or '#'
+	// cannot smuggle extra pragmas into the DSN. url.URL{Path: ...} is not
+	// enough: it escapes a Windows drive path whole (file:C%3A%5C...), which
+	// SQLite rejects as an invalid URI authority.
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
 	q.Set("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "busy_timeout(5000)")
-	dsnURL.RawQuery = q.Encode()
-	dsn := dsnURL.String()
+	dsn := sqliteFileDSN(absPath, q.Encode())
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -83,6 +87,24 @@ func Open(ctx context.Context, path string) (*Index, error) {
 		_ = os.Chmod(path+suffix, 0o600)
 	}
 	return idx, nil
+}
+
+// sqliteFileDSN builds a file: URI with each path segment escaped, keeping a
+// Windows drive letter intact (file:///C:/state/index.db). Mirrors the
+// server store's helper; the agent cannot import the server packages.
+func sqliteFileDSN(absPath, query string) string {
+	parts := strings.Split(filepath.ToSlash(absPath), "/")
+	for i, part := range parts {
+		if i == 0 && len(part) == 2 && part[1] == ':' {
+			continue // drive letter
+		}
+		parts[i] = url.PathEscape(part)
+	}
+	joined := strings.Join(parts, "/")
+	if !strings.HasPrefix(joined, "/") {
+		joined = "/" + joined
+	}
+	return "file://" + joined + "?" + query
 }
 
 // Close releases the index.
