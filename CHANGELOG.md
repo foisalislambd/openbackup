@@ -10,6 +10,8 @@ older agent keeps working against a newer server, so upgrade the server first.
 
 ## Unreleased
 
+## [0.6.0] - 2026-12-25
+
 ### Added
 
 - `.openbackupignore` files, gitignore-style, shared by the scanner, the watcher and delta backups. JSON include and exclude still outrank them, and a negation cannot undo a built-in rule.
