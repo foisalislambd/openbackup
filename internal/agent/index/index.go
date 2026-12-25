@@ -383,13 +383,19 @@ func (i *Index) PathsUnder(ctx context.Context, prefix string) ([]string, error)
 	if filepath.IsAbs(prefix) || strings.Contains(prefix, `:\`) || strings.HasPrefix(prefix, `\\`) {
 		native = filepath.Clean(prefix)
 	}
+	// Also match the slash-rooted form: on Windows a prefix like /home/Foo
+	// is not "absolute" (no drive letter), so native above loses the root
+	// while stored rows may keep it.
+	rooted := "/" + slash
 	rows, err := i.db.QueryContext(ctx, `
-		SELECT path FROM files WHERE path = ? OR path = ?
+		SELECT path FROM files WHERE path = ? OR path = ? OR path = ?
+		 OR substr(path, 1, length(?)) = ?
 		 OR substr(path, 1, length(?)) = ?
 		 OR substr(path, 1, length(?)) = ?`,
-		slash, native,
+		slash, native, rooted,
 		slash+"/", slash+"/",
 		native+string(filepath.Separator), native+string(filepath.Separator),
+		rooted+"/", rooted+"/",
 	)
 	if err != nil {
 		return nil, err
