@@ -2,9 +2,9 @@ package engine
 
 import (
 	"context"
+	"path"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/foisalislambd/openbackup/internal/agent/config"
 	"github.com/foisalislambd/openbackup/internal/agent/index"
@@ -29,12 +29,13 @@ func (e *Engine) seedIndex(ctx context.Context, roots []config.Root) error {
 	for _, snap := range snaps {
 		byID[snap.ID] = snap
 	}
-	full, ok := newestFull(snaps, byID)
+	full, ok := newestFull(snaps, byID, e.config().DeviceID)
 	if !ok {
 		return nil
 	}
 
 	cursor := ""
+	seenCursors := map[string]bool{}
 	batch := make([]index.Change, 0, 500)
 	flush := func() error {
 		if len(batch) == 0 {
@@ -52,7 +53,7 @@ func (e *Engine) seedIndex(ctx context.Context, roots []config.Root) error {
 			return err
 		}
 		for _, ent := range entries {
-			if ent.Type != api.EntryFile || len(ent.Chunks) == 0 {
+			if ent.Type != api.EntryFile || (len(ent.Chunks) == 0 && ent.Size > 0) {
 				continue
 			}
 			abs, ok := absFromSnapshot(roots, ent.Path)
@@ -65,7 +66,7 @@ func (e *Engine) seedIndex(ctx context.Context, roots []config.Root) error {
 				State: index.FileState{
 					Path:    abs,
 					Size:    ent.Size,
-					ModTime: ent.ModTime.UTC().Truncate(time.Second),
+					ModTime: ent.ModTime.UTC(),
 					Digest:  ent.Digest,
 					Chunks:  ent.Chunks,
 					Mode:    ent.Mode,
@@ -80,6 +81,10 @@ func (e *Engine) seedIndex(ctx context.Context, roots []config.Root) error {
 		if next == "" {
 			break
 		}
+		if seenCursors[next] {
+			break
+		}
+		seenCursors[next] = true
 		cursor = next
 	}
 	if err := flush(); err != nil {
@@ -89,17 +94,27 @@ func (e *Engine) seedIndex(ctx context.Context, roots []config.Root) error {
 	return nil
 }
 
-func newestFull(snaps []api.Snapshot, byID map[string]api.Snapshot) (api.Snapshot, bool) {
+// newestFull finds the newest complete full snapshot belonging to THIS
+// device. Seeding from another device's snapshot would record its chunks
+// against this machine's files whenever size and mtime happen to match.
+func newestFull(snaps []api.Snapshot, byID map[string]api.Snapshot, deviceID string) (api.Snapshot, bool) {
+	own := func(snap api.Snapshot) bool {
+		return deviceID == "" || snap.DeviceID == "" || snap.DeviceID == deviceID
+	}
+	var best api.Snapshot
+	found := false
 	for _, snap := range snaps {
-		if snap.Status != api.SnapshotStatusComplete || snap.Error != "" {
+		if snap.Status != api.SnapshotStatusComplete || snap.Error != "" || !own(snap) {
 			continue
 		}
 		cur := snap
 		seen := map[string]bool{}
 		for {
 			if cur.Kind == api.SnapshotFull || cur.ParentID == "" {
-				if cur.Kind == api.SnapshotFull && cur.Status == api.SnapshotStatusComplete && cur.Error == "" {
-					return cur, true
+				if cur.Kind == api.SnapshotFull && cur.Status == api.SnapshotStatusComplete && cur.Error == "" && own(cur) {
+					if !found || cur.StartedAt.After(best.StartedAt) {
+						best, found = cur, true
+					}
 				}
 				break
 			}
@@ -114,7 +129,7 @@ func newestFull(snaps []api.Snapshot, byID map[string]api.Snapshot) (api.Snapsho
 			cur = parent
 		}
 	}
-	return api.Snapshot{}, false
+	return best, found
 }
 
 func absFromSnapshot(roots []config.Root, snapPath string) (string, bool) {
@@ -127,6 +142,12 @@ func absFromSnapshot(roots []config.Root, snapPath string) (string, bool) {
 		if rel == "" || strings.Contains(rel, "\x00") {
 			continue
 		}
+		// A crafted entry must not seed index rows outside the root.
+		clean := path.Clean("/" + rel)
+		if clean == "/" || strings.HasPrefix(rel, "../") || rel == ".." {
+			continue
+		}
+		rel = strings.TrimPrefix(clean, "/")
 		absRoot, err := filepath.Abs(root.Path)
 		if err != nil {
 			continue

@@ -13,7 +13,7 @@ export function bytes(n: number | undefined): string {
       return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${unit}`
     }
   }
-  return `${value.toFixed(1)} EB`
+  return `${(value / 1024).toFixed(1)} EB`
 }
 
 /** rate renders a speed, with 0 meaning no limit rather than "stopped". */

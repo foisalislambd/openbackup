@@ -7,13 +7,16 @@ import (
 	"net/http"
 
 	"github.com/foisalislambd/openbackup/internal/bufpool"
-	"golang.org/x/sync/semaphore"
 )
 
 // errUploadTooLarge is returned when the wire bytes plus the declared
 // plaintext cannot fit in the in-flight budget. It is not a busy signal:
 // retrying the same request will not succeed until the budget is raised.
 var errUploadTooLarge = errors.New("httpapi: upload exceeds the in-flight budget")
+
+// errBodyTooLarge marks an upload body past the configured limit, so the
+// handler can answer 413 instead of a generic 400.
+var errBodyTooLarge = errors.New("httpapi: body too large")
 
 func (s *Server) uploadBudgetWeight() int64 {
 	if s.cfg.UploadBudgetBytes > 0 {
@@ -29,7 +32,11 @@ func (s *Server) uploadBudgetWeight() int64 {
 // still does not fit.
 func (s *Server) admitUpload(r *http.Request, limit int64) (func(), int64, error) {
 	if s.uploadBudget == nil {
-		s.uploadBudget = semaphore.NewWeighted(s.uploadBudgetWeight())
+		// New always sets the budget. A hand-built Server without one must
+		// not lazily create it here: concurrent first uploads would race on
+		// the field and could each build their own semaphore, silently
+		// multiplying the budget.
+		return nil, 0, errors.New("httpapi: upload budget not configured")
 	}
 	n := r.ContentLength
 	if n <= 0 || n > limit {
@@ -82,7 +89,7 @@ func readUpload(r io.Reader, contentLength, limit int64) (data []byte, cleanup f
 		limit = 16 << 20
 	}
 	if contentLength > limit {
-		return nil, cleanup, errors.New("body too large")
+		return nil, cleanup, errBodyTooLarge
 	}
 	if contentLength > 0 {
 		buf := bufpool.Get(int(contentLength))
@@ -99,7 +106,7 @@ func readUpload(r io.Reader, contentLength, limit int64) (data []byte, cleanup f
 		return nil, cleanup, err
 	}
 	if int64(len(body)) > limit {
-		return nil, cleanup, errors.New("body too large")
+		return nil, cleanup, errBodyTooLarge
 	}
 	return body, cleanup, nil
 }

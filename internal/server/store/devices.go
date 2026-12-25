@@ -38,6 +38,10 @@ type Device struct {
 // CreateDevice registers an agent and returns the stored record. tokenHash must
 // already be hashed by the caller.
 func (db *DB) CreateDevice(ctx context.Context, d Device, tokenHash string) (*Device, error) {
+	if tokenHash == "" || d.UserID == "" {
+		return nil, ErrConflict
+	}
+	d.Name = truncate(d.Name, 128)
 	if d.ID == "" {
 		d.ID = idgen.NewPrefixed("dev")
 	}
@@ -60,6 +64,9 @@ const deviceColumns = `id, user_id, name, hostname, platform, os_version, agent_
 
 // DeviceByTokenHash authenticates an agent request.
 func (db *DB) DeviceByTokenHash(ctx context.Context, tokenHash string) (*Device, error) {
+	if tokenHash == "" {
+		return nil, ErrNotFound
+	}
 	return scanDevice(db.sql.QueryRowContext(ctx,
 		`SELECT `+deviceColumns+` FROM devices WHERE token_hash = ? AND revoked = 0`, tokenHash))
 }
@@ -105,10 +112,10 @@ func (db *DB) ListDevices(ctx context.Context, userID string) ([]api.Device, err
 		       (SELECT COUNT(*) FROM snapshots s WHERE s.device_id = d.id AND s.status = ?) AS snapshot_count,
 		       COALESCE((SELECT s.total_bytes FROM snapshots s
 		                 WHERE s.device_id = d.id AND s.status = ?
-		                 ORDER BY s.started_at DESC LIMIT 1), 0) AS logical_bytes,
+		                 ORDER BY s.started_at DESC, s.rowid DESC LIMIT 1), 0) AS logical_bytes,
 		       COALESCE((SELECT s.completed_at FROM snapshots s
 		                 WHERE s.device_id = d.id AND s.status = ?
-		                 ORDER BY s.started_at DESC LIMIT 1), 0) AS last_complete,
+		                 ORDER BY s.started_at DESC, s.rowid DESC LIMIT 1), 0) AS last_complete,
 		       COALESCE((SELECT u.alert_after_hours FROM users u WHERE u.id = d.user_id), 48)
 		FROM devices d WHERE d.user_id = ? AND d.revoked = 0
 		ORDER BY d.created_at ASC`,
@@ -141,11 +148,23 @@ func (db *DB) ListDevices(ctx context.Context, userID string) ([]api.Device, err
 			t := fromMillis(lastComplete)
 			d.LastBackupAt = &t
 		}
-		d.Health = deviceHealth(d, fromMillis(lastComplete), time.Duration(alertHours)*time.Hour)
+		d.Health = deviceHealth(d, fromMillis(lastComplete), alertDuration(alertHours))
 		d.Encrypted = d.KeyID != ""
 		out = append(out, d)
 	}
 	return out, rows.Err()
+}
+
+// alertDuration converts a stored hour count without overflowing
+// time.Duration on a corrupt or absurd value.
+func alertDuration(hours int) time.Duration {
+	if hours <= 0 {
+		return 0
+	}
+	if hours > 24*365 {
+		hours = 24 * 365
+	}
+	return time.Duration(hours) * time.Hour
 }
 
 // deviceHealth derives the traffic-light status shown in the dashboard.
@@ -168,6 +187,13 @@ func deviceHealth(d api.Device, lastComplete time.Time, staleAfter time.Duration
 
 // TouchDevice records a heartbeat.
 func (db *DB) TouchDevice(ctx context.Context, deviceID string, hb api.HeartbeatRequest) error {
+	// Clamp agent-reported numbers to plausible ranges so a broken or hostile
+	// agent cannot store nonsense the dashboard then renders as fact.
+	hb.QueuedFiles = max(hb.QueuedFiles, 0)
+	hb.QueuedBytes = max(hb.QueuedBytes, 0)
+	hb.FilesDone = max(hb.FilesDone, 0)
+	hb.FilesTotal = max(hb.FilesTotal, 0)
+	hb.BatteryPct = min(max(hb.BatteryPct, 0), 100)
 	res, err := db.sql.ExecContext(ctx,
 		`UPDATE devices SET last_seen = ?, state = ?, state_reason = ?, queued_files = ?, queued_bytes = ?,
 		 last_error = ?, agent_version = COALESCE(NULLIF(?, ''), agent_version),
@@ -183,6 +209,9 @@ func (db *DB) TouchDevice(ctx context.Context, deviceID string, hb api.Heartbeat
 
 // RenameDevice updates the display name.
 func (db *DB) RenameDevice(ctx context.Context, userID, deviceID, name string) error {
+	if truncate(name, 128) == "" {
+		return ErrConflict
+	}
 	res, err := db.sql.ExecContext(ctx,
 		`UPDATE devices SET name = ? WHERE id = ? AND user_id = ?`, truncate(name, 128), deviceID, userID)
 	return affected(res, err)

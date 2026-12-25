@@ -1,3 +1,5 @@
+import { useState } from 'react'
+
 import { api } from '../lib/bridge'
 import { useAction, useAsync } from '../lib/use-status'
 import type { Folder, Overview } from '../lib/types'
@@ -12,6 +14,7 @@ export function Folders({ status }: { status: Overview }) {
   const folders = useAsync(() => api.folders(), [status.folder_count, status.missing_folders])
   const suggestions = useAsync(() => api.suggestedFolders(), [status.folder_count])
   const action = useAction()
+  const [confirmRemove, setConfirmRemove] = useState('')
 
   const reload = () => {
     folders.reload()
@@ -19,7 +22,11 @@ export function Folders({ status }: { status: Overview }) {
   }
 
   const add = () => action.run(api.chooseFolder, reload)
-  const remove = (folder: Folder) => action.run(() => api.removeFolder(folder.path), reload)
+  const remove = (folder: Folder) =>
+    action.run(() => api.removeFolder(folder.path), () => {
+      setConfirmRemove('')
+      reload()
+    })
   const toggle = (folder: Folder) =>
     action.run(() => api.setFolderEnabled(folder.path, !folder.enabled), reload)
 
@@ -75,17 +82,45 @@ export function Folders({ status }: { status: Overview }) {
                   </p>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
-                  {folder.exists && (
-                    <Button tone="quiet" onClick={() => action.run(() => api.revealFolder(folder.path))}>
-                      Open
-                    </Button>
+                  {confirmRemove === folder.path ? (
+                    <>
+                      <span className="text-xs text-ink-muted">
+                        Stop backing this up? Existing backups stay.
+                      </span>
+                      <Button tone="danger" busy={action.busy} onClick={() => remove(folder)}>
+                        Remove
+                      </Button>
+                      <Button
+                        tone="quiet"
+                        disabled={action.busy}
+                        onClick={() => setConfirmRemove('')}
+                      >
+                        Cancel
+                      </Button>
+                    </>
+                  ) : (
+                    <>
+                      {folder.exists && (
+                        <Button
+                          tone="quiet"
+                          disabled={action.busy}
+                          onClick={() => action.run(() => api.revealFolder(folder.path))}
+                        >
+                          Open
+                        </Button>
+                      )}
+                      <Button tone="quiet" disabled={action.busy} onClick={() => toggle(folder)}>
+                        {folder.enabled ? 'Pause' : 'Resume'}
+                      </Button>
+                      <Button
+                        tone="quiet"
+                        disabled={action.busy}
+                        onClick={() => setConfirmRemove(folder.path)}
+                      >
+                        Remove
+                      </Button>
+                    </>
                   )}
-                  <Button tone="quiet" onClick={() => toggle(folder)}>
-                    {folder.enabled ? 'Pause' : 'Resume'}
-                  </Button>
-                  <Button tone="quiet" onClick={() => remove(folder)}>
-                    Remove
-                  </Button>
                 </div>
               </div>
             ))}

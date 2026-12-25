@@ -35,18 +35,40 @@ func NewBucket(bytesPerSec int64) *Bucket {
 func (b *Bucket) SetRate(bytesPerSec int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// Settle the bucket at the old rate first, so time already elapsed is
+	// not retroactively refilled at the new (possibly much higher) rate.
+	b.refillLocked()
 	if bytesPerSec <= 0 {
 		b.rate, b.capacity, b.tokens = 0, 0, 0
 		return
 	}
+	wasUnlimited := b.rate == 0
 	b.rate = float64(bytesPerSec)
 	b.capacity = float64(bytesPerSec)
 	if b.tokens > b.capacity {
 		b.tokens = b.capacity
 	}
-	if b.last.IsZero() {
+	if b.last.IsZero() || wasUnlimited {
+		// A fresh or previously-unlimited bucket starts full, so enabling a
+		// limit does not stall the first chunk for a whole second.
 		b.last = b.now()
 		b.tokens = b.capacity
+	}
+}
+
+// refillLocked credits tokens for elapsed time. Caller holds mu.
+func (b *Bucket) refillLocked() {
+	if b.rate == 0 || b.last.IsZero() {
+		return
+	}
+	now := b.now()
+	elapsed := now.Sub(b.last).Seconds()
+	if elapsed > 0 {
+		b.tokens += elapsed * b.rate
+		if b.tokens > b.capacity {
+			b.tokens = b.capacity
+		}
+		b.last = now
 	}
 }
 
@@ -59,8 +81,11 @@ func (b *Bucket) Rate() int64 {
 
 // Wait blocks until n bytes may be sent or ctx is cancelled.
 func (b *Bucket) Wait(ctx context.Context, n int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if n <= 0 {
-		return ctx.Err()
+		return nil
 	}
 	for {
 		delay, ok := b.reserve(n)
@@ -87,29 +112,27 @@ func (b *Bucket) reserve(n int) (time.Duration, bool) {
 	if b.rate == 0 {
 		return 0, true
 	}
-	now := b.now()
 	if b.last.IsZero() {
-		b.last = now
+		b.last = b.now()
 	}
-	elapsed := now.Sub(b.last).Seconds()
-	if elapsed > 0 {
-		b.tokens += elapsed * b.rate
-		if b.tokens > b.capacity {
-			b.tokens = b.capacity
-		}
-		b.last = now
-	}
+	b.refillLocked()
 
 	need := float64(n)
 	// A single chunk can exceed the per-second capacity on a very slow link.
-	// Allow it through once the bucket is full rather than deadlocking.
-	if need > b.capacity {
-		need = b.capacity
+	// Let it through once the bucket is full rather than deadlocking — but
+	// charge the full size, driving tokens negative (debt). Capping the
+	// charge at capacity, as before, let a 4 MiB chunk pass every second on
+	// a 100 KiB/s limit: the limiter was bypassed by exactly the large
+	// uploads it exists to pace. With debt, the next request waits until
+	// the oversized chunk has been paid for, so the average rate holds.
+	threshold := need
+	if threshold > b.capacity {
+		threshold = b.capacity
 	}
-	if b.tokens >= need {
+	if b.tokens >= threshold {
 		b.tokens -= need
 		return 0, true
 	}
-	missing := need - b.tokens
+	missing := threshold - b.tokens
 	return time.Duration(missing / b.rate * float64(time.Second)), false
 }

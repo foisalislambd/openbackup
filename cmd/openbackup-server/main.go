@@ -7,12 +7,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -41,6 +44,9 @@ func run(args []string) error {
 	command := "serve"
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		command, args = args[0], args[1:]
+	} else if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "-help") {
+		usage()
+		return nil
 	}
 	switch command {
 	case "serve":
@@ -54,6 +60,9 @@ func run(args []string) error {
 	case "health":
 		return runHealth(args)
 	case "version":
+		if len(args) > 0 {
+			return fmt.Errorf("version takes no arguments")
+		}
 		fmt.Println(version.String())
 		return nil
 	case "help", "-h", "--help":
@@ -82,6 +91,7 @@ Configuration comes from the environment; every value has a working default:
   OPENBACKUP_PUBLIC_URL        externally reachable URL
   OPENBACKUP_ADMIN_EMAIL       bootstrap the first account
   OPENBACKUP_ADMIN_PASSWORD    bootstrap password
+  OPENBACKUP_USER_PASSWORD     password for 'user add' (keeps it out of argv)
   OPENBACKUP_RETENTION_DAYS    default snapshot retention  (default 30)
   OPENBACKUP_QUOTA_BYTES       per-account quota, e.g. 500GB
   OPENBACKUP_TRUST_PROXY       honour X-Forwarded-For      (default false)
@@ -140,14 +150,34 @@ func openBlobs(ctx context.Context, cfg config.Config) (store.Blobs, error) {
 	if endpoint := os.Getenv("OPENBACKUP_S3_ENDPOINT"); endpoint != "" {
 		useSSL := true
 		if v := os.Getenv("OPENBACKUP_S3_USE_SSL"); v != "" {
-			useSSL = v != "false" && v != "0"
+			parsed, err := strconv.ParseBool(strings.TrimSpace(v))
+			if err != nil {
+				// "FALSE" or "no" used to be read as true (only the exact
+				// strings "false"/"0" disabled TLS), which either broke a
+				// private MinIO or, worse, trained operators to ignore the
+				// setting. An unparseable value now fails at startup.
+				return nil, fmt.Errorf("config: OPENBACKUP_S3_USE_SSL must be a boolean: %w", err)
+			}
+			useSSL = parsed
+		}
+		bucket := os.Getenv("OPENBACKUP_S3_BUCKET")
+		accessKey := os.Getenv("OPENBACKUP_S3_ACCESS_KEY")
+		secretKey := os.Getenv("OPENBACKUP_S3_SECRET_KEY")
+		if bucket == "" {
+			return nil, errors.New("config: OPENBACKUP_S3_BUCKET is required when OPENBACKUP_S3_ENDPOINT is set")
+		}
+		if (accessKey == "") != (secretKey == "") {
+			return nil, errors.New("config: OPENBACKUP_S3_ACCESS_KEY and OPENBACKUP_S3_SECRET_KEY must be set together")
+		}
+		if strings.Contains(endpoint, "://") || strings.Contains(endpoint, "/") {
+			return nil, errors.New("config: OPENBACKUP_S3_ENDPOINT must be a host[:port] without a scheme or path")
 		}
 		return store.NewS3Blobs(ctx, store.S3Config{
 			Endpoint:  endpoint,
-			Bucket:    os.Getenv("OPENBACKUP_S3_BUCKET"),
+			Bucket:    bucket,
 			Prefix:    os.Getenv("OPENBACKUP_S3_PREFIX"),
-			AccessKey: os.Getenv("OPENBACKUP_S3_ACCESS_KEY"),
-			SecretKey: os.Getenv("OPENBACKUP_S3_SECRET_KEY"),
+			AccessKey: accessKey,
+			SecretKey: secretKey,
 			Region:    os.Getenv("OPENBACKUP_S3_REGION"),
 			UseSSL:    useSSL,
 		})
@@ -161,6 +191,9 @@ func runServe(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("serve: unexpected arguments %q", strings.Join(fs.Args(), " "))
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -173,9 +206,20 @@ func runServe(args []string) error {
 
 	if *addr != "" {
 		d.cfg.Addr = *addr
+		// The override bypassed config validation; run it again so a bad
+		// --addr fails here with a clear message, not inside Listen.
+		if err := d.cfg.Validate(); err != nil {
+			return err
+		}
 	}
 	if err := bootstrapAdmin(ctx, d); err != nil {
 		return err
+	}
+	if !d.cfg.SecureCookies && !isLoopbackAddr(d.cfg.Addr) {
+		d.log.Warn("serving the dashboard and API without TLS on a non-loopback address; "+
+			"session cookies and device tokens will cross the network in clear text. "+
+			"Terminate TLS in a proxy and set OPENBACKUP_PUBLIC_URL to the https address",
+			"addr", d.cfg.Addr)
 	}
 
 	ui := web.Handler()
@@ -195,8 +239,13 @@ func runServe(args []string) error {
 	defer srv.Close()
 
 	// Maintenance runs in the background: retention, garbage collection, and
-	// cleaning up after agents that died mid-backup.
-	go maintenance.New(d.db, d.blobs, d.log).Start(ctx, d.cfg.GCInterval)
+	// cleaning up after agents that died mid-backup. It is waited for at
+	// shutdown so it cannot still be writing while the database closes.
+	maintenanceDone := make(chan struct{})
+	go func() {
+		defer close(maintenanceDone)
+		maintenance.New(d.db, d.blobs, d.log).Start(ctx, d.cfg.GCInterval)
+	}()
 
 	httpServer := &http.Server{
 		Addr:    d.cfg.Addr,
@@ -205,26 +254,55 @@ func runServe(args []string) error {
 		// hours on a slow link, and cutting it off would be worse than useless.
 		ReadHeaderTimeout: 20 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
+	// Bind before announcing readiness: "server listening" in the log must
+	// mean the port is actually held, not merely attempted.
+	listener, err := net.Listen("tcp", d.cfg.Addr)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", d.cfg.Addr, err)
+	}
 	errCh := make(chan error, 1)
 	go func() {
-		d.log.Info("server listening", "addr", d.cfg.Addr, "version", version.Version, "public_url", d.cfg.PublicURL)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		d.log.Info("server listening", "addr", listener.Addr().String(), "version", version.Version, "public_url", d.cfg.PublicURL)
+		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
 
 	select {
 	case err := <-errCh:
+		stop()
+		<-maintenanceDone
 		return err
 	case <-ctx.Done():
 		d.log.Info("shutting down")
 		// Give in-flight uploads and restores a moment to finish cleanly.
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		return httpServer.Shutdown(shutdownCtx)
+		err := httpServer.Shutdown(shutdownCtx)
+		select {
+		case <-maintenanceDone:
+		case <-time.After(10 * time.Second):
+			d.log.Warn("maintenance did not stop within 10s; closing anyway")
+		}
+		return err
 	}
+}
+
+// isLoopbackAddr reports whether a listen address only accepts local
+// connections. An empty or wildcard host is not loopback.
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // bootstrapAdmin creates the first account from the environment, which is what
@@ -268,30 +346,45 @@ func runHealth(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("health: unexpected arguments %q", strings.Join(fs.Args(), " "))
+	}
+	if *timeout <= 0 {
+		return errors.New("health: --timeout must be positive")
+	}
 
-	url := *target
-	if url == "" {
+	probe := *target
+	if probe == "" {
 		addr := os.Getenv("OPENBACKUP_ADDR")
 		if addr == "" {
 			addr = ":18200"
 		}
-		if strings.HasPrefix(addr, ":") {
-			addr = "127.0.0.1" + addr
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return fmt.Errorf("health: OPENBACKUP_ADDR %q is not host:port", addr)
 		}
-		url = "http://" + addr
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			host = "127.0.0.1"
+		}
+		probe = "http://" + net.JoinHostPort(host, port)
+	}
+	parsed, err := url.Parse(probe)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return fmt.Errorf("health: --url %q must be an http(s) base URL", probe)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(url, "/")+"/api/v1/health", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(probe, "/")+"/api/v1/health", nil)
 	if err != nil {
 		return err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("server is not answering on %s: %w", url, err)
+		return fmt.Errorf("server is not answering on %s: %w", probe, err)
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("server returned %s", resp.Status)
 	}
@@ -305,7 +398,11 @@ func runCheck(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	ctx := context.Background()
+	if fs.NArg() > 0 {
+		return fmt.Errorf("check: unexpected arguments %q", strings.Join(fs.Args(), " "))
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	d, err := setup(ctx)
 	if err != nil {
 		return err
@@ -336,14 +433,26 @@ func runInvite(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	ctx := context.Background()
+	if fs.NArg() > 0 {
+		return fmt.Errorf("invite: unexpected arguments %q", strings.Join(fs.Args(), " "))
+	}
+	if len(*label) > 128 {
+		return errors.New("invite: --label must be at most 128 characters")
+	}
+	if *email != "" {
+		if err := auth.ValidateEmail(*email); err != nil {
+			return err
+		}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	d, err := setup(ctx)
 	if err != nil {
 		return err
 	}
 	defer d.Close()
 
-	user, err := resolveUser(ctx, d, *email)
+	user, err := resolveUser(ctx, d, auth.NormalizeEmail(*email))
 	if err != nil {
 		return err
 	}
@@ -379,7 +488,7 @@ Run this on the device you want to back up:
 func localURL(addr string) string {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return "http://localhost" + addr
+		return "http://localhost:18200"
 	}
 	if host == "" || host == "0.0.0.0" || host == "::" {
 		host = "localhost"
@@ -398,13 +507,25 @@ func runUser(args []string) error {
 	}
 	fs := flag.NewFlagSet("user add", flag.ContinueOnError)
 	email := fs.String("email", "", "email address")
-	password := fs.String("password", "", "password (generated when omitted)")
+	password := fs.String("password", "", "password (generated and printed when omitted; OPENBACKUP_USER_PASSWORD keeps it out of argv)")
 	admin := fs.Bool("admin", true, "grant administrator rights")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("user add: unexpected arguments %q", strings.Join(fs.Args(), " "))
+	}
 	if *email == "" {
 		return errors.New("--email is required")
+	}
+	if err := auth.ValidateEmail(*email); err != nil {
+		return err
+	}
+	*email = auth.NormalizeEmail(*email)
+	if *password == "" {
+		// Prefer the environment over argv: a password on the command line
+		// is visible in the process list and shell history.
+		*password = os.Getenv("OPENBACKUP_USER_PASSWORD")
 	}
 	generated := false
 	if *password == "" {
@@ -416,7 +537,8 @@ func runUser(args []string) error {
 		generated = true
 	}
 
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	d, err := setup(ctx)
 	if err != nil {
 		return err

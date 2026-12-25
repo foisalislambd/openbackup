@@ -53,6 +53,8 @@ probe.
 | `POST /api/v1/agent/heartbeat` | Report state and receive commands and policy |
 | `POST /api/v1/agent/chunks/missing` | Send digests, get back the ones to upload |
 | `PUT /api/v1/agent/chunks/{digest}` | Upload one chunk, body is raw bytes |
+| `PUT /api/v1/agent/chunks/batch` | Upload several chunks in one request |
+| `GET /api/v1/agent/files/versions?path=…` | Distinct versions of one file across backups |
 | `GET /api/v1/agent/chunks/{digest}` | Download one chunk, for restore |
 | `POST /api/v1/agent/snapshots` | Start a snapshot (full, or a delta with a parent) |
 | `GET /api/v1/agent/snapshots` | List the account's snapshots |
@@ -122,6 +124,7 @@ at, within a minute.
 | `GET /api/v1/ui/snapshots`, `GET …/{id}`, `DELETE …/{id}` | Browse and remove backups |
 | `GET /api/v1/ui/snapshots/{id}/browse` | List a snapshot; `children=1` for one folder at a time |
 | `GET /api/v1/ui/snapshots/{id}/search?q=` | Find paths in one snapshot by name |
+| `GET /api/v1/ui/files/versions?path=…` | Distinct versions of one file across backups |
 | `PATCH /api/v1/ui/snapshots/{id}` | Pin or unpin a snapshot (`{"pinned": true}`) |
 | `GET /api/v1/ui/snapshots/{id}/download?path=…` | Download one file |
 | `GET /api/v1/ui/snapshots/{id}/archive?prefix=…` | Download a folder as a streamed ZIP |

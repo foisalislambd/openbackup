@@ -9,6 +9,7 @@
 package uploader
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,7 +17,9 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/foisalislambd/openbackup/internal/agent/scanner"
 	"github.com/foisalislambd/openbackup/internal/api"
 	"github.com/foisalislambd/openbackup/internal/bufpool"
 	"github.com/foisalislambd/openbackup/internal/chunk"
@@ -111,7 +114,12 @@ func New(opts Options) (*Uploader, error) {
 	if concurrency <= 0 {
 		concurrency = 3
 	}
-	chunker, err := chunk.NewChunker(nil, cfg)
+	if concurrency > 32 {
+		concurrency = 32
+	}
+	// The chunker is Reset onto each file before use; start it on an empty
+	// reader rather than nil, which the chunker rightly rejects.
+	chunker, err := chunk.NewChunker(bytes.NewReader(nil), cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +138,30 @@ func New(opts Options) (*Uploader, error) {
 
 // SetGate installs a callback invoked before each chunk batch is uploaded.
 // The engine uses it to apply CPU and pause policy in the middle of a large file.
-func (u *Uploader) SetGate(fn func(context.Context) error) { u.gate = fn }
+func (u *Uploader) SetGate(fn func(context.Context) error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.gate = fn
+}
+
+func (u *Uploader) gateFn() func(context.Context) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.gate
+}
+
+// DiscardPending drops queued chunks without uploading. The engine calls it
+// after a failed run so a later snapshot entry can never reference chunks
+// that were queued by a run that did not finish uploading them.
+func (u *Uploader) DiscardPending() {
+	u.mu.Lock()
+	b := u.pending
+	u.pending = newBatch()
+	u.mu.Unlock()
+	if b != nil {
+		b.release()
+	}
+}
 
 // SetReadLimit paces how fast file contents are read. Zero disables the limit.
 func (u *Uploader) SetReadLimit(bytesPerSec int64) {
@@ -140,11 +171,14 @@ func (u *Uploader) SetReadLimit(bytesPerSec int64) {
 		u.readLim = nil
 		return
 	}
-	burst := int(bytesPerSec)
+	burst := bytesPerSec
 	if burst < 64<<10 {
 		burst = 64 << 10
 	}
-	u.readLim = rate.NewLimiter(rate.Limit(bytesPerSec), burst)
+	if burst > 64<<20 {
+		burst = 64 << 20
+	}
+	u.readLim = rate.NewLimiter(rate.Limit(bytesPerSec), int(burst))
 }
 
 // Buffered reports how many plaintext bytes are waiting for the next upload.
@@ -240,11 +274,34 @@ type FileResult struct {
 // whatever bytes were read are hashed and stored consistently, and a file that
 // kept changing shows up as changed in the next pass, when it has settled.
 func (u *Uploader) UploadFile(ctx context.Context, path string, expectedSize int64) (*FileResult, error) {
+	return u.UploadFileExpected(ctx, path, expectedSize, 0, time.Time{})
+}
+
+// UploadFileExpected is UploadFile with the identity the scanner recorded.
+// If the path was replaced by a symlink (or a different file) between the
+// scan and the open, following it would back up data outside the configured
+// roots under this file's name, so the opened file must be the scanned one.
+func (u *Uploader) UploadFileExpected(ctx context.Context, path string, expectedSize int64, expectedInode uint64, expectedModTime time.Time) (*FileResult, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	before, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() {
+		return nil, fmt.Errorf("uploader: %s is not a regular file", path)
+	}
+	if before.Size() != expectedSize || (!expectedModTime.IsZero() && !before.ModTime().UTC().Equal(expectedModTime.UTC())) {
+		return nil, fmt.Errorf("uploader: %s changed since it was scanned; it will be retried", path)
+	}
+	if expectedInode != 0 {
+		if got := scanner.FileIdent(before); got != 0 && got != expectedInode {
+			return nil, fmt.Errorf("uploader: %s was replaced while it was being backed up", path)
+		}
+	}
 
 	cfg := u.chunkConfig()
 	window := bufpool.Get(chunk.BufferSize(cfg, expectedSize))
@@ -303,6 +360,15 @@ func (u *Uploader) UploadFile(ctx context.Context, path string, expectedSize int
 			return nil, err
 		}
 	}
+	// A file that changed while it was read would be stored as a torn mix of
+	// two versions and then marked settled. Refuse it instead: the previous
+	// backed-up version stays in the snapshot and the next pass retries.
+	if after, err := f.Stat(); err == nil {
+		if after.Size() != result.Size || !after.ModTime().Equal(before.ModTime()) ||
+			(expectedInode != 0 && scanner.FileIdent(after) != 0 && scanner.FileIdent(after) != expectedInode) {
+			return nil, fmt.Errorf("uploader: %s changed while it was being read; it will be retried", path)
+		}
+	}
 	result.Digest = u.fileHash.Hex()
 	u.stats.FilesUploaded.Add(1)
 	return result, nil
@@ -359,8 +425,8 @@ func (p *pacedReader) Read(buf []byte) (int, error) {
 
 // flushBatch uploads the chunks in a batch that the server does not already have.
 func (u *Uploader) flushBatch(ctx context.Context, b *batch) (uploaded, skipped int64, err error) {
-	if u.gate != nil {
-		if err := u.gate(ctx); err != nil {
+	if gate := u.gateFn(); gate != nil {
+		if err := gate(ctx); err != nil {
 			return 0, 0, err
 		}
 	}

@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -50,7 +51,9 @@ func listenForRaise(ctx context.Context, raise func()) {
 				return
 			}
 			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-			line, _ := bufio.NewReader(conn).ReadString('\n')
+			// The payload is one short word; cap the read so a local process
+			// cannot make this goroutine buffer without bound.
+			line, _ := bufio.NewReader(io.LimitReader(conn, 64)).ReadString('\n')
 			_ = conn.Close()
 			if line != "" {
 				raise()

@@ -98,29 +98,41 @@ func (db *DB) LatestIntegrityRun(ctx context.Context) (IntegrityRun, error) {
 	return run, nil
 }
 
-// UsersOwningDigests lists accounts that uploaded any of the given blobs.
+// UsersOwningDigests lists accounts that uploaded or whose snapshots
+// reference any of the given blobs, so an integrity failure alerts every
+// account that would fail to restore, not only the original uploader.
 func (db *DB) UsersOwningDigests(ctx context.Context, digests []string) ([]string, error) {
-	if len(digests) == 0 {
-		return nil, nil
-	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(digests)), ",")
-	args := make([]any, len(digests))
-	for i, d := range digests {
-		args[i] = d
-	}
-	rows, err := db.sql.QueryContext(ctx,
-		`SELECT DISTINCT user_id FROM account_chunks WHERE digest IN (`+placeholders+`)`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	seen := make(map[string]struct{})
 	var out []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+	for start := 0; start < len(digests); start += sqliteMaxParams {
+		batch := digests[start:min(start+sqliteMaxParams, len(digests))]
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
+		args := append(batchArgs(batch), batchArgs(batch)...)
+		rows, err := db.sql.QueryContext(ctx, `
+			SELECT user_id FROM account_chunks WHERE digest IN (`+placeholders+`)
+			UNION
+			SELECT s.user_id FROM snapshot_chunks sc
+			JOIN snapshots s ON s.id = sc.snapshot_id
+			WHERE sc.digest IN (`+placeholders+`)`, args...)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, id)
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if _, dup := seen[id]; !dup {
+				seen[id] = struct{}{}
+				out = append(out, id)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
 	}
-	return out, rows.Err()
+	return out, nil
 }

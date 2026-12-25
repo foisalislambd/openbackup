@@ -25,6 +25,7 @@ export function Button({
 }: ButtonHTMLAttributes<HTMLButtonElement> & { tone?: Tone; busy?: boolean }) {
   return (
     <button
+      type="button"
       {...rest}
       disabled={rest.disabled || busy}
       className={`inline-flex items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-sm font-semibold
@@ -37,12 +38,21 @@ export function Button({
   )
 }
 
-export function Progress({ value, onDark = false }: { value: number; onDark?: boolean }) {
+export function Progress({
+  value,
+  onDark = false,
+  label = 'Progress',
+}: {
+  value: number
+  onDark?: boolean
+  label?: string
+}) {
   const width = Math.max(0, Math.min(100, value))
   return (
     <div
       className={onDark ? 'h-1.5 overflow-hidden rounded-full bg-white/25' : 'progress-track'}
       role="progressbar"
+      aria-label={label}
       aria-valuenow={Math.round(width)}
       aria-valuemin={0}
       aria-valuemax={100}
@@ -177,6 +187,7 @@ export function Toggle({
         disabled={disabled}
         onClick={() => onChange(!checked)}
         className={`mt-0.5 h-5 w-9 shrink-0 rounded-full transition-colors disabled:opacity-50
+          focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40
           ${checked ? 'bg-brand' : 'bg-border-subtle'}`}
       >
         <span
@@ -208,7 +219,10 @@ export function Notice({
     bad: 'border-bad/40 bg-bad/10 text-ink',
   }
   return (
-    <div className={`flex items-start justify-between gap-4 rounded-lg border p-3.5 ${tones[tone]}`}>
+    <div
+      role={tone === 'bad' || tone === 'warn' ? 'alert' : 'status'}
+      className={`flex items-start justify-between gap-4 rounded-lg border p-3.5 ${tones[tone]}`}
+    >
       <div className="min-w-0">
         {title && <p className="text-sm font-medium">{title}</p>}
         {children && <p className="selectable mt-0.5 text-sm text-ink-muted">{children}</p>}

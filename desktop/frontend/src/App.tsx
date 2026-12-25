@@ -24,7 +24,15 @@ const tabs: { id: Tab; label: string; icon: string }[] = [
 const THEME_KEY = 'openbackup-desktop-theme'
 
 function useTheme() {
-  const [dark, setDark] = useState(() => document.documentElement.classList.contains('dark'))
+  const [dark, setDark] = useState(() => {
+    if (document.documentElement.classList.contains('dark')) return true
+    try {
+      const theme = localStorage.getItem(THEME_KEY)
+      return theme === 'dark' || (theme !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+    } catch {
+      return false
+    }
+  })
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
     document.documentElement.classList.toggle('light', !dark)
@@ -49,7 +57,7 @@ export default function App() {
         {error ? (
           <>
             <p className="selectable max-w-md text-center text-sm">{error}</p>
-            <button className="text-sm text-brand underline" onClick={refresh}>
+            <button type="button" className="text-sm text-brand underline" onClick={refresh}>
               Try again
             </button>
           </>
@@ -103,7 +111,7 @@ export default function App() {
                   : 'text-ink-muted hover:bg-surface-muted hover:text-ink'
               }`}
           >
-            <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.7">
+            <svg viewBox="0 0 24 24" aria-hidden className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.7">
               <path d={item.icon} strokeLinecap="round" strokeLinejoin="round" />
             </svg>
             {item.label}

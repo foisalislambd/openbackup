@@ -82,6 +82,7 @@ export function Settings({ status, onLoggedOut }: { status: Overview; onLoggedOu
           error={uploadError}
         >
           <Input
+            disabled={action.busy}
             value={uploadText}
             onChange={(event) => setUploadText(event.target.value)}
             onBlur={commitUpload}
@@ -100,6 +101,7 @@ export function Settings({ status, onLoggedOut }: { status: Overview; onLoggedOu
           >
             <input
               type="range"
+              disabled={action.busy}
               min={10}
               max={100}
               step={5}
@@ -123,18 +125,21 @@ export function Settings({ status, onLoggedOut }: { status: Overview; onLoggedOu
 
         <div className="mt-2 divide-y divide-border-subtle">
           <Toggle
+            disabled={action.busy}
             checked={draft.pause_on_metered}
             onChange={(value) => save({ ...draft, pause_on_metered: value })}
             label="Pause on metered connections"
             description="Avoids using up a mobile hotspot or a capped connection."
           />
           <Toggle
+            disabled={action.busy}
             checked={draft.pause_on_battery}
             onChange={(value) => save({ ...draft, pause_on_battery: value })}
             label="Pause while on battery"
             description="Off by default: a laptop that is never plugged in would otherwise never be backed up."
           />
           <Toggle
+            disabled={action.busy}
             checked={draft.pause_while_fullscreen}
             onChange={(value) => save({ ...draft, pause_while_fullscreen: value })}
             label="Pause during games and presentations"
@@ -400,6 +405,11 @@ function About() {
         </div>
       )}
 
+      {action.error && (
+        <div className="mt-3">
+          <Notice tone="bad">{action.error}</Notice>
+        </div>
+      )}
       <div className="mt-4 flex flex-wrap gap-2">
         <Button disabled={checking} onClick={() => void checkUpdates()}>
           {checking ? 'Checking…' : 'Check for updates'}

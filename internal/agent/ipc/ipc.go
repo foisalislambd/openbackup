@@ -95,10 +95,14 @@ func Listen(stateDir string, handler Handler) (*Server, error) {
 		_ = ln.Close()
 		return nil, err
 	}
-	if err := os.WriteFile(s.path, raw, 0o600); err != nil {
+	// Atomic write with owner-only permissions: WriteFile would keep a
+	// pre-existing file's wider permissions, follow a symlink, and let a
+	// concurrent Dial read a half-written token.
+	if err := writeControlFile(s.path, raw); err != nil {
 		_ = ln.Close()
 		return nil, err
 	}
+	_ = os.Chmod(stateDir, 0o700)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", s.auth(s.handleStatus))
@@ -121,9 +125,42 @@ func Listen(stateDir string, handler Handler) (*Server, error) {
 	return s, nil
 }
 
-// Close stops the server and removes the control file.
+func writeControlFile(path string, raw []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), controlFile+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// Close stops the server and removes the control file, but only if it is
+// still ours: a newer agent may have replaced it.
 func (s *Server) Close() error {
-	_ = os.Remove(s.path)
+	if raw, err := os.ReadFile(s.path); err == nil {
+		var c control
+		if json.Unmarshal(raw, &c) == nil && c.Token == s.token {
+			_ = os.Remove(s.path)
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	return s.http.Shutdown(ctx)
@@ -149,7 +186,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	limit := 100
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-			limit = n
+			limit = min(n, 1000)
 		}
 	}
 	writeJSON(w, s.handler.RecentEvents(limit))
@@ -165,6 +202,10 @@ func (s *Server) handlePause(w http.ResponseWriter, r *http.Request) {
 	if raw := r.URL.Query().Get("for"); raw != "" {
 		parsed, err := time.ParseDuration(raw)
 		if err != nil {
+			http.Error(w, "invalid duration", http.StatusBadRequest)
+			return
+		}
+		if parsed < 0 {
 			http.Error(w, "invalid duration", http.StatusBadRequest)
 			return
 		}
@@ -214,7 +255,7 @@ func Dial(stateDir string) (*Client, error) {
 		return nil, err
 	}
 	var c control
-	if err := json.Unmarshal(raw, &c); err != nil {
+	if err := json.Unmarshal(raw, &c); err != nil || c.Port < 1 || c.Port > 65535 || c.Token == "" {
 		return nil, ErrNotRunning
 	}
 	return &Client{
@@ -280,8 +321,11 @@ func (c *Client) call(ctx context.Context, method, path string, out any) error {
 		return ErrNotRunning
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		// Stale control file: whatever listens there now is not our agent.
+		return ErrNotRunning
+	}
 	if resp.StatusCode != http.StatusOK {
-		// Carry the agent's explanation through, so a refused reload says why.
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 		if msg := strings.TrimSpace(string(body)); msg != "" {
 			return errors.New(msg)

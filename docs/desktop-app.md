@@ -8,12 +8,15 @@ Closing the window hides to the tray; backups keep running in the same process.
 **Quit** from the tray stops backups until you open the app again (or sign in —
 login autostart launches the app with `--background`).
 
-Available for Windows, macOS and Linux. Same screens and design on every platform.
+Release downloads exist for Windows and Linux (amd64). macOS builds from
+source with `make desktop`. Same screens and design on every platform.
 
 - **Windows:** download the installer (or the portable `.exe`) from the
   [releases page](https://github.com/foisalislambd/openbackup/releases). That
-  single app is enough — you do **not** install a separate agent, and you do
-  **not** need Run as administrator.
+  single app is enough — you do **not** install a separate agent. The
+  installer installs for all users and Windows will ask for administrator
+  approval; the portable `.exe` needs no install at all. Verify either
+  against the release's `SHA256SUMS` file if you want to check the download.
 - **Linux:** the installer asks if you want the desktop app after the CLI is
   installed (CLI is optional for servers/headless):
 
@@ -45,8 +48,9 @@ LaunchAgent). Headless / server installs can still use `openbackup service`.
 | --- | --- |
 | **Overview** | The one answer that matters: everything is backed up, or here is what is wrong. Last backup, files protected, size, versions kept. Back up now, pause for an hour |
 | **Folders** | What is backed up, with the folders found on this computer that are not yet included and a button for each. Pause or remove one, or open it in the file manager |
-| **Restore** | Browse any backup one folder at a time, search by name, restore to a folder you pick, with progress and a cancel button |
-| **Settings** | Upload ceiling, the CPU threshold, and the pause rules for metered connections, battery and full-screen apps. End-to-end encryption, including the recovery code. **Check for updates** downloads the latest installer from GitHub Releases. **Log out** to disconnect this device |
+| **Restore** | Browse any backup one folder at a time, search by name, restore to a folder you pick, with progress and a cancel button. Restoring never overwrites an existing file |
+| **Logs** | What is transferring right now, and recent file activity |
+| **Settings** | Upload ceiling, the CPU threshold, and the pause rules for metered connections, battery and full-screen apps. End-to-end encryption, including the recovery code. **Check for updates** asks GitHub for the latest release and opens its download in your browser. **Log out** to disconnect this device |
 | **Diagnostics** | The same checks as `openbackup doctor`: configuration, service, server, folders, backups. Plus a link to the logs and to the dashboard |
 
 ## Updating on Windows
@@ -57,8 +61,10 @@ LaunchAgent). Headless / server installs can still use `openbackup service`.
 2. Run the new installer. It stops the running app (window + agent), replaces
    the files, and keeps your connection settings.
 3. **Uninstall** (Windows Apps or Start Menu) stops the app, removes login
-   autostart, and deletes local OpenBackup data on that PC. Server-side backups
-   are not deleted.
+   autostart, and — after warning you — deletes local OpenBackup data on that
+   PC, including the stored recovery code. Server-side backups are not
+   deleted, but encrypted ones cannot be opened without that code, so write
+   it down first.
 
 The installer and the in-app version string both use [`VERSION.md`](../VERSION.md)
 (for example `0.3.1` in the file, `v0.3.1` in the app, product version `0.3.1`).

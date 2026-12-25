@@ -16,9 +16,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Least privilege per job below: build jobs run npm/Go build scripts and
+# only need to read; only the docker job pushes packages and only the
+# publish job writes contents (tag + release).
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 concurrency:
   group: release-main
@@ -33,6 +35,7 @@ jobs:
   version:
     name: Decide version
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     outputs:
       skip: ${{ steps.decide.outputs.skip }}
       tag: ${{ steps.decide.outputs.tag }}
@@ -80,6 +83,17 @@ jobs:
           tag=$(printf '%s\n' "$out" | awk -F= '/^tag=/{print substr($0, index($0, "=")+1); exit}')
           product=$(printf '%s\n' "$out" | awk -F= '/^product=/{print substr($0, index($0, "=")+1); exit}')
           message=$(printf '%s\n' "$out" | awk -F= '/^message=/{print substr($0, index($0, "=")+1); exit}')
+          # A previous run may have pushed the tag and then failed before
+          # creating the release. The version check alone would skip every
+          # retry forever, so treat "tag exists, release missing" as a
+          # release still to publish; the publish job is idempotent.
+          if [ "$skip" = "true" ] && [ -n "$tag" ] &&
+             git rev-parse -q --verify "refs/tags/${tag}" >/dev/null &&
+             [ "$(git rev-list -n 1 "$tag")" = "$(git rev-parse HEAD)" ] &&
+             ! gh release view "$tag" >/dev/null 2>&1; then
+            skip=false
+            message="Tag ${tag} exists without a GitHub Release; resuming the release."
+          fi
           {
             echo "skip=$skip"
             echo "version=$version"
@@ -98,6 +112,7 @@ jobs:
     needs: version
     if: needs.version.result == 'success' && needs.version.outputs.skip != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -124,6 +139,7 @@ jobs:
     needs: version
     if: needs.version.result == 'success' && needs.version.outputs.skip != 'true'
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -190,6 +206,7 @@ jobs:
     needs: version
     if: needs.version.result == 'success' && needs.version.outputs.skip != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -236,6 +253,10 @@ jobs:
     needs: version
     if: needs.version.result == 'success' && needs.version.outputs.skip != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v7
 
@@ -296,12 +317,17 @@ jobs:
             DATE=${{ steps.meta.outputs.date }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
 
   publish:
     name: Create GitHub Release
     needs: [version, cli, desktop-windows, desktop-linux, docker]
     if: needs.version.result == 'success' && needs.version.outputs.skip != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -324,8 +350,13 @@ jobs:
           cp artifacts/openbackup-desktop-windows/* release/
           cp artifacts/openbackup-desktop-linux/* release/
           cd release
-          # Refresh checksums for the full set of assets.
-          sha256sum ./* > SHA256SUMS
+          # Refresh checksums for the full set of assets. Write outside the
+          # directory first: redirecting into SHA256SUMS inside it makes the
+          # glob include the (truncated, still being written) checksum file
+          # itself, so its own entry could never verify.
+          rm -f SHA256SUMS
+          sha256sum ./* > ../SHA256SUMS.tmp
+          mv ../SHA256SUMS.tmp SHA256SUMS
           ls -la
 
       - name: Create tag and release
@@ -336,8 +367,19 @@ jobs:
           set -eu
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG" -m "Release $TAG"
-          git push origin "$TAG"
+          # Idempotent: a resumed release may already have its tag. Only
+          # accept it if it points at this commit.
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            tagged=$(git rev-list -n 1 "$TAG")
+            if [ "$tagged" != "$(git rev-parse HEAD)" ]; then
+              echo "::error::tag $TAG points at $tagged, not this commit"
+              exit 1
+            fi
+            echo "tag $TAG already exists at this commit"
+          else
+            git tag -a "$TAG" -m "Release $TAG"
+            git push origin "$TAG"
+          fi
 
           extra=$(awk '
             { sub(/\r$/, "") }
@@ -369,7 +411,13 @@ jobs:
             fi
           } > release-notes.md
 
-          gh release create "$TAG" release/* \
-            --title "OpenBackup ${TAG}" \
-            --notes-file release-notes.md \
-            --latest
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+            gh release edit "$TAG" --title "OpenBackup ${TAG}" \
+              --notes-file release-notes.md --latest
+          else
+            gh release create "$TAG" release/* \
+              --title "OpenBackup ${TAG}" \
+              --notes-file release-notes.md \
+              --latest
+          fi

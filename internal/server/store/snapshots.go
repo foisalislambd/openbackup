@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/foisalislambd/openbackup/internal/api"
+	"github.com/foisalislambd/openbackup/internal/hash"
 	"github.com/foisalislambd/openbackup/internal/idgen"
 )
 
@@ -19,26 +20,43 @@ import (
 const maxChainLength = 64
 
 // StartSnapshot opens a snapshot for a device.
+//
+// The parent check and the insert happen in one write transaction: without
+// that, retention could delete the parent between the check and the insert,
+// leaving a delta whose base is gone and which can never be restored.
 func (db *DB) StartSnapshot(ctx context.Context, userID, deviceID string, req api.StartSnapshotRequest) (string, api.SnapshotKind, string, error) {
+	if len(req.Roots) > 1024 {
+		return "", "", "", ErrConflict
+	}
 	roots, err := json.Marshal(req.Roots)
 	if err != nil {
 		return "", "", "", err
+	}
+	if len(roots) > 256<<10 {
+		return "", "", "", ErrConflict
 	}
 	kind := req.Kind
 	if kind != api.SnapshotDelta {
 		kind = api.SnapshotFull
 	}
 	parent := req.ParentID
+
+	tx, err := db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return "", "", "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	if kind == api.SnapshotDelta {
 		// Refuse to chain onto a parent that is not a completed snapshot owned by
 		// this same device. Cross-account or foreign-device parents would leak
 		// another tree into restores; an unresolvable / over-long chain would
 		// produce a snapshot that cannot be restored.
-		ok, err := db.deltaParentOK(ctx, userID, deviceID, parent)
+		ok, err := deltaParentOK(ctx, tx, userID, deviceID, parent)
 		if err != nil {
 			return "", "", "", err
 		}
-		chain, chainErr := db.snapshotChain(ctx, parent)
+		chain, chainErr := snapshotChain(ctx, tx, parent)
 		if !ok || chainErr != nil || len(chain) == 0 || len(chain) >= maxChainLength {
 			kind = api.SnapshotFull
 			parent = ""
@@ -48,33 +66,44 @@ func (db *DB) StartSnapshot(ctx context.Context, userID, deviceID string, req ap
 	}
 
 	id := idgen.NewPrefixed("snp")
+	now := time.Now().UTC()
 	started := req.StartedAt
-	if started.IsZero() {
-		started = time.Now().UTC()
+	if started.IsZero() || started.After(now) {
+		// A client clock in the future must not mint a snapshot that retention
+		// can never expire and that always sorts as the newest.
+		started = now
 	}
 	var parentArg any
 	if parent != "" {
 		parentArg = parent
 	}
-	_, err = db.sql.ExecContext(ctx,
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO snapshots (id, user_id, device_id, kind, status, parent_id, started_at, updated_at, roots)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, userID, deviceID, string(kind), api.SnapshotStatusRunning, parentArg, toMillis(started),
-		toMillis(time.Now().UTC()), string(roots))
-	if err != nil {
+		toMillis(now), string(roots)); err != nil {
+		return "", "", "", err
+	}
+	if err := tx.Commit(); err != nil {
 		return "", "", "", err
 	}
 	return id, kind, parent, nil
 }
 
+// querier is the subset of *sql.DB / *sql.Tx the chain helpers need, so the
+// same checks can run inside the caller's write transaction.
+type querier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 // deltaParentOK reports whether parent is a completed snapshot belonging to this
 // device (and therefore this account).
-func (db *DB) deltaParentOK(ctx context.Context, userID, deviceID, parent string) (bool, error) {
+func deltaParentOK(ctx context.Context, q querier, userID, deviceID, parent string) (bool, error) {
 	if parent == "" {
 		return false, nil
 	}
 	var owner, device, status string
-	err := db.sql.QueryRowContext(ctx,
+	err := q.QueryRowContext(ctx,
 		`SELECT user_id, device_id, status FROM snapshots WHERE id = ?`, parent).
 		Scan(&owner, &device, &status)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -137,11 +166,75 @@ func (db *DB) AddEntries(ctx context.Context, snapshotID string, entries []api.E
 	}
 	defer refStmt.Close()
 
+	// Paths replaced by this batch: their old chunk references may become
+	// stale and are cleaned up after the inserts. Old chunk lists are read
+	// first so cleanup only touches digests that actually changed — rescanning
+	// every entry of a million-file snapshot per batch would be quadratic.
+	replaced := make(map[string]struct{}, len(entries))
+	oldChunks := make(map[string][]string, len(entries))
+	{
+		paths := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if path, err := cleanStoredPath(e.Path); err == nil {
+				paths = append(paths, path)
+			}
+		}
+		for start := 0; start < len(paths); start += sqliteMaxParams {
+			batch := paths[start:min(start+sqliteMaxParams, len(paths))]
+			placeholders := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
+			rows, err := tx.QueryContext(ctx,
+				`SELECT path, chunks FROM entries WHERE snapshot_id = ? AND path IN (`+placeholders+`)`,
+				append([]any{snapshotID}, batchArgs(batch)...)...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var path, chunkJSON string
+				if err := rows.Scan(&path, &chunkJSON); err != nil {
+					rows.Close()
+					return err
+				}
+				if chunkJSON != "" {
+					var digests []string
+					_ = json.Unmarshal([]byte(chunkJSON), &digests)
+					oldChunks[path] = digests
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+		}
+	}
+	newChunks := make(map[string]struct{})
 	for _, e := range entries {
 		path, err := cleanStoredPath(e.Path)
 		if err != nil {
 			return err
 		}
+		if e.Size < 0 {
+			return ErrConflict
+		}
+		switch e.Type {
+		case api.EntryFile, api.EntryDir, api.EntrySymlink:
+		default:
+			return ErrConflict
+		}
+		if e.Digest != "" {
+			if err := hash.Validate(e.Digest); err != nil {
+				return err
+			}
+		}
+		for _, digest := range e.Chunks {
+			if err := hash.Validate(digest); err != nil {
+				return err
+			}
+		}
+		if e.Type != api.EntryFile && len(e.Chunks) > 0 {
+			return ErrConflict
+		}
+		replaced[path] = struct{}{}
 		var chunkJSON string
 		if len(e.Chunks) > 0 {
 			raw, err := json.Marshal(e.Chunks)
@@ -155,10 +248,34 @@ func (db *DB) AddEntries(ctx context.Context, snapshotID string, entries []api.E
 			return err
 		}
 		for _, digest := range e.Chunks {
+			newChunks[digest] = struct{}{}
 			if _, err := refStmt.ExecContext(ctx, snapshotID, digest); err != nil {
 				return err
 			}
 		}
+	}
+
+	// Last write wins within a snapshot: a path re-added after being marked
+	// deleted in an earlier batch must be visible again (tree resolution
+	// would otherwise let the same-snapshot deletion hide the new entry),
+	// and chunk references left behind by a replaced entry must not pin
+	// blobs forever.
+	for path := range replaced {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM deletions WHERE snapshot_id = ? AND path = ?`, snapshotID, path); err != nil {
+			return err
+		}
+	}
+	var stale []string
+	for _, digests := range oldChunks {
+		for _, digest := range digests {
+			if _, still := newChunks[digest]; !still {
+				stale = append(stale, digest)
+			}
+		}
+	}
+	if err := pruneStaleRefs(ctx, tx, snapshotID, stale); err != nil {
+		return err
 	}
 
 	if len(deleted) > 0 {
@@ -168,17 +285,76 @@ func (db *DB) AddEntries(ctx context.Context, snapshotID string, entries []api.E
 			return err
 		}
 		defer delStmt.Close()
+		var stale []string
 		for _, p := range deleted {
 			path, err := cleanStoredPath(p)
 			if err != nil {
 				return err
 			}
+			var chunkJSON string
+			err = tx.QueryRowContext(ctx,
+				`SELECT chunks FROM entries WHERE snapshot_id = ? AND path = ?`, snapshotID, path).Scan(&chunkJSON)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if chunkJSON != "" {
+				var digests []string
+				_ = json.Unmarshal([]byte(chunkJSON), &digests)
+				stale = append(stale, digests...)
+			}
 			if _, err := delStmt.ExecContext(ctx, snapshotID, path); err != nil {
 				return err
 			}
+			// A deletion supersedes an entry stored earlier in this same
+			// snapshot; keeping the entry would pin its chunks and could
+			// resurface if the deletion row were ever cleaned up.
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM entries WHERE snapshot_id = ? AND path = ?`, snapshotID, path); err != nil {
+				return err
+			}
+		}
+		if err := pruneStaleRefs(ctx, tx, snapshotID, stale); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()
+}
+
+// pruneStaleRefs deletes snapshot_chunks rows for candidate digests that no
+// entry in the snapshot references any more (an entry was replaced or deleted
+// within the snapshot). Without it those blobs are pinned forever: GC sees a
+// reference, quota counts them, and no later operation removes the row. Only
+// candidates are examined, and the entry scan runs only when a batch actually
+// changed an entry's chunk list.
+func pruneStaleRefs(ctx context.Context, tx *sql.Tx, snapshotID string, candidates []string) error {
+	if len(candidates) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	uniq := candidates[:0]
+	for _, d := range candidates {
+		if _, dup := seen[d]; dup {
+			continue
+		}
+		seen[d] = struct{}{}
+		uniq = append(uniq, d)
+	}
+	for start := 0; start < len(uniq); start += sqliteMaxParams {
+		batch := uniq[start:min(start+sqliteMaxParams, len(uniq))]
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
+		args := append([]any{snapshotID}, batchArgs(batch)...)
+		args = append(args, snapshotID)
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM snapshot_chunks
+			WHERE snapshot_id = ? AND digest IN (`+placeholders+`)
+			  AND digest NOT IN (
+			    SELECT je.value FROM entries e, json_each(e.chunks) je
+			    WHERE e.snapshot_id = ? AND e.chunks <> ''
+			  )`, args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CompleteSnapshot closes a snapshot after verifying that every chunk it
@@ -186,11 +362,38 @@ func (db *DB) AddEntries(ctx context.Context, snapshotID string, entries []api.E
 //
 // This check is the difference between a backup product and a hopeful one: a
 // snapshot is only marked complete when the server can prove it is restorable.
+// The missing-chunk check and the status update share one write transaction
+// so a concurrent AddEntries cannot slip unverified entries into a snapshot
+// that is being completed.
 func (db *DB) CompleteSnapshot(ctx context.Context, snapshotID string, req api.CompleteSnapshotRequest) error {
-	missing, err := db.MissingSnapshotChunks(ctx, snapshotID, 5)
+	tx, err := db.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT sc.digest FROM snapshot_chunks sc
+		 LEFT JOIN chunks c ON c.digest = sc.digest
+		 WHERE sc.snapshot_id = ? AND c.digest IS NULL LIMIT 5`, snapshotID)
+	if err != nil {
+		return err
+	}
+	var missing []string
+	for rows.Next() {
+		var d string
+		if err := rows.Scan(&d); err != nil {
+			rows.Close()
+			return err
+		}
+		missing = append(missing, d)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
 	status := api.SnapshotStatusComplete
 	errMsg := req.Error
 	if len(missing) > 0 {
@@ -201,18 +404,24 @@ func (db *DB) CompleteSnapshot(ctx context.Context, snapshotID string, req api.C
 		status = api.SnapshotStatusFailed
 	}
 
+	now := time.Now().UTC()
 	completed := req.CompletedAt
-	if completed.IsZero() {
-		completed = time.Now().UTC()
+	if completed.IsZero() || completed.After(now) {
+		// A future completion time would make the device look freshly backed
+		// up forever and suppress stale-backup alerts.
+		completed = now
 	}
 	// Before the status update. A kill here leaves the snapshot running.
 	crashWait("snapshot-complete")
-	res, err := db.sql.ExecContext(ctx,
+	res, err := tx.ExecContext(ctx,
 		`UPDATE snapshots SET status = ?, completed_at = ?, file_count = ?, dir_count = ?, total_bytes = ?,
 		 uploaded_bytes = ?, skipped_count = ?, error = ? WHERE id = ? AND status = ?`,
-		status, toMillis(completed), req.FileCount, req.DirCount, req.TotalBytes, req.UploadedBytes,
-		req.SkippedCount, truncate(errMsg, 1024), snapshotID, api.SnapshotStatusRunning)
+		status, toMillis(completed), max(req.FileCount, 0), max(req.DirCount, 0), max(req.TotalBytes, 0),
+		max(req.UploadedBytes, 0), max(req.SkippedCount, 0), truncate(errMsg, 1024), snapshotID, api.SnapshotStatusRunning)
 	if err := affected(res, err); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	if status == api.SnapshotStatusFailed {
@@ -315,7 +524,7 @@ func (db *DB) ListSnapshots(ctx context.Context, userID, deviceID string, limit 
 		query += ` AND s.device_id = ?`
 		args = append(args, deviceID)
 	}
-	query += ` ORDER BY s.started_at DESC LIMIT ?`
+	query += ` ORDER BY s.started_at DESC, s.rowid DESC LIMIT ?`
 	args = append(args, limit)
 
 	rows, err := db.sql.QueryContext(ctx, query, args...)
@@ -367,7 +576,7 @@ func scanSnapshot(scan func(dest ...any) error) (api.Snapshot, error) {
 func (db *DB) LatestSnapshotID(ctx context.Context, deviceID string) (string, error) {
 	var id string
 	err := db.sql.QueryRowContext(ctx,
-		`SELECT id FROM snapshots WHERE device_id = ? AND status = ? ORDER BY started_at DESC LIMIT 1`,
+		`SELECT id FROM snapshots WHERE device_id = ? AND status = ? ORDER BY started_at DESC, rowid DESC LIMIT 1`,
 		deviceID, api.SnapshotStatusComplete).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
@@ -377,7 +586,7 @@ func (db *DB) LatestSnapshotID(ctx context.Context, deviceID string) (string, er
 
 // snapshotChain returns the snapshot ids from the full snapshot at the base of
 // the chain up to and including id.
-func (db *DB) snapshotChain(ctx context.Context, id string) ([]string, error) {
+func snapshotChain(ctx context.Context, q querier, id string) ([]string, error) {
 	if id == "" {
 		return nil, nil
 	}
@@ -389,7 +598,7 @@ func (db *DB) snapshotChain(ctx context.Context, id string) ([]string, error) {
 			parent sql.NullString
 			status string
 		)
-		err := db.sql.QueryRowContext(ctx,
+		err := q.QueryRowContext(ctx,
 			`SELECT kind, parent_id, status FROM snapshots WHERE id = ?`, current).Scan(&kind, &parent, &status)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -460,7 +669,15 @@ func (db *DB) treeChildren(ctx context.Context, snapshotID string, q TreeQuery) 
 
 	out := make([]api.Entry, 0, limit)
 	cursor := q.Cursor
+	// A resume cursor names the last child of the previous page; rows under
+	// it are still ahead of the cursor in path order and must be skipped, or
+	// that child is emitted again on this page.
 	lastChild := ""
+	if cursor != "" {
+		if name, _ := childOf(prefix, cursor); name == cursor {
+			lastChild = cursor
+		}
+	}
 	for len(out) < limit {
 		rows, _, err := db.treeRange(ctx, snapshotID,
 			TreeQuery{Prefix: prefix, Cursor: cursor, Limit: fetch})
@@ -527,7 +744,7 @@ func (db *DB) treeRange(ctx context.Context, snapshotID string, q TreeQuery) ([]
 	if limit <= 0 || limit > 5000 {
 		limit = 1000
 	}
-	chain, err := db.snapshotChain(ctx, snapshotID)
+	chain, err := snapshotChain(ctx, db.sql, snapshotID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -576,6 +793,7 @@ func (db *DB) treeRange(ctx context.Context, snapshotID string, q TreeQuery) ([]
 	removed AS (
 		SELECT d.path AS path, MAX(c.seq) AS seq
 		FROM deletions d JOIN chain c ON c.sid = d.snapshot_id
+		WHERE d.path > ?` + strings.Replace(pathFilter, "e2.path", "d.path", -1) + `
 		GROUP BY d.path
 	)
 	SELECT l.path, l.type, l.size, l.mode, l.mtime, l.digest, l.link_target, l.chunks
@@ -591,6 +809,12 @@ func (db *DB) treeRange(ctx context.Context, snapshotID string, q TreeQuery) ([]
 	}
 	if needle != "" {
 		args = append(args, needle)
+	}
+	// The removed CTE repeats the cursor/prefix filter (without the name
+	// filter: a deletion must apply even when searching).
+	args = append(args, q.Cursor)
+	if prefix != "" {
+		args = append(args, prefix, prefix+"/", prefix+"0")
 	}
 	args = append(args, limit+1)
 

@@ -239,8 +239,52 @@ func (c *Config) normalize() {
 	if c.Limits.UploadConcurrency <= 0 {
 		c.Limits.UploadConcurrency = def.Limits.UploadConcurrency
 	}
-	if c.Limits.MaxCPUPercent <= 0 {
-		c.Limits.MaxCPUPercent = def.Limits.MaxCPUPercent
+	if c.Limits.UploadConcurrency > 32 {
+		c.Limits.UploadConcurrency = 32
+	}
+	// MaxCPUPercent 0 is a deliberate "never pause for CPU" (the default is
+	// already filled in before unmarshal, so an absent field keeps 70).
+	if c.Limits.MaxCPUPercent < 0 {
+		c.Limits.MaxCPUPercent = 0
+	}
+	if c.Limits.MaxCPUPercent > 100 {
+		c.Limits.MaxCPUPercent = 100
+	}
+	if c.Limits.UploadBytesPerSec < 0 {
+		c.Limits.UploadBytesPerSec = 0
+	}
+	if c.Limits.ReadBytesPerSec < 0 {
+		c.Limits.ReadBytesPerSec = 0
+	}
+	if c.Limits.AgentCPUPercent < 0 {
+		c.Limits.AgentCPUPercent = 0
+	}
+	if c.Limits.AgentCPUPercent > 100 {
+		c.Limits.AgentCPUPercent = 100
+	}
+	if c.Limits.MinBatteryPercent < 0 {
+		c.Limits.MinBatteryPercent = 0
+	}
+	if c.Limits.MinBatteryPercent > 100 {
+		c.Limits.MinBatteryPercent = 100
+	}
+	if c.Limits.MemoryLimitBytes < -1 {
+		c.Limits.MemoryLimitBytes = -1
+	}
+	if c.Schedule.Debounce > time.Hour {
+		c.Schedule.Debounce = time.Hour
+	}
+	if c.Schedule.HeartbeatInterval < 5*time.Second {
+		c.Schedule.HeartbeatInterval = 5 * time.Second
+	}
+	if c.Schedule.FullScanInterval < time.Minute {
+		c.Schedule.FullScanInterval = time.Minute
+	}
+	if c.Schedule.MaxDeltaChainLength > 1000 {
+		c.Schedule.MaxDeltaChainLength = 1000
+	}
+	if c.Limits.Priority != "background" && c.Limits.Priority != "normal" && c.Limits.Priority != "foreground" {
+		c.Limits.Priority = "background"
 	}
 	if c.Limits.Priority == "" {
 		c.Limits.Priority = "background"
@@ -253,6 +297,27 @@ func (c *Config) normalize() {
 	}
 	if len(c.Roots) == 0 && !c.RootsChosen {
 		c.Roots = DetectRoots()
+	}
+	c.dedupeRootNames()
+}
+
+// dedupeRootNames makes snapshot root names unique and safe. Two roots both
+// named "projects" (~/a/Projects and ~/b/Projects) would write into the same
+// snapshot namespace and shadow each other's files; a hand-edited name with a
+// slash or ".." would escape it entirely.
+func (c *Config) dedupeRootNames() {
+	seen := make(map[string]bool, len(c.Roots))
+	for i := range c.Roots {
+		name := c.Roots[i].Name
+		if name == "" || strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+			name = rootName(c.Roots[i].Path)
+		}
+		base := name
+		for n := 2; seen[strings.ToLower(name)]; n++ {
+			name = fmt.Sprintf("%s-%d", base, n)
+		}
+		seen[strings.ToLower(name)] = true
+		c.Roots[i].Name = name
 	}
 }
 
@@ -302,12 +367,42 @@ func (c *Config) Settings() Settings {
 func (c *Config) Update(fn func(*Config) error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Re-read the file first: the daemon, the CLI and the desktop app each
+	// hold their own copy, and saving a stale copy would silently undo the
+	// other process's change (a folder added, a pause, even a fresh token).
+	if c.path != "" {
+		if _, statErr := os.Stat(c.path); statErr == nil {
+			fresh, err := Load(c.path)
+			if err != nil {
+				return err
+			}
+			c.assignFrom(fresh)
+		}
+	}
 	if fn != nil {
 		if err := fn(c); err != nil {
 			return err
 		}
 	}
+	c.dedupeRootNames()
 	return c.saveLocked()
+}
+
+// assignFrom copies every persisted field from fresh, keeping this config's
+// own mutex and path.
+func (c *Config) assignFrom(fresh *Config) {
+	c.ServerURL = fresh.ServerURL
+	c.DeviceID = fresh.DeviceID
+	c.DeviceToken = fresh.DeviceToken
+	c.DeviceName = fresh.DeviceName
+	c.Roots = fresh.Roots
+	c.RootsChosen = fresh.RootsChosen
+	c.Ignore = fresh.Ignore
+	c.Limits = fresh.Limits
+	c.Schedule = fresh.Schedule
+	c.Encryption = fresh.Encryption
+	c.Paused = fresh.Paused
+	c.LogLevel = fresh.LogLevel
 }
 
 // Save writes the configuration atomically with owner-only permissions.
@@ -350,6 +445,13 @@ func (c *Config) saveLocked() error {
 		_ = os.Remove(tmpName)
 		return err
 	}
+	// fsync before rename: without it a power cut can leave the renamed file
+	// empty, and this file holds the only copy of the device token and key.
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
 		return err
@@ -360,6 +462,10 @@ func (c *Config) saveLocked() error {
 	if err := os.Rename(tmpName, c.path); err != nil {
 		_ = os.Remove(tmpName)
 		return err
+	}
+	if dir, err := os.Open(filepath.Dir(c.path)); err == nil {
+		_ = dir.Sync() // best effort; unsupported on some platforms
+		_ = dir.Close()
 	}
 	return nil
 }
@@ -438,15 +544,40 @@ func (c *Config) AddRoot(path string) error {
 			return fmt.Errorf("config: %s is already covered by %s", abs, r.Path)
 		}
 	}
-	c.Roots = append(c.Roots, Root{Name: rootName(abs), Path: abs, Enabled: true})
+	name := rootName(abs)
+	base := name
+	for n := 2; c.rootNameTaken(name); n++ {
+		name = fmt.Sprintf("%s-%d", base, n)
+	}
+	c.Roots = append(c.Roots, Root{Name: name, Path: abs, Enabled: true})
 	return nil
+}
+
+func (c *Config) rootNameTaken(name string) bool {
+	for _, r := range c.Roots {
+		if strings.EqualFold(r.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// SamePath compares two filesystem paths the way the platform does: exact on
+// Linux, case-insensitive on Windows and macOS. Lower-casing unconditionally
+// would let "folders remove /home/foo" remove a different folder /home/Foo.
+func SamePath(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 // RemoveRoot drops a folder by path or name.
 func (c *Config) RemoveRoot(pathOrName string) error {
-	target := strings.ToLower(strings.TrimSpace(pathOrName))
+	target := strings.TrimSpace(pathOrName)
 	for i, r := range c.Roots {
-		if strings.ToLower(r.Path) == target || strings.ToLower(r.Name) == target {
+		if SamePath(r.Path, target) || strings.EqualFold(r.Name, target) {
 			c.Roots = append(c.Roots[:i], c.Roots[i+1:]...)
 			return nil
 		}
@@ -475,10 +606,10 @@ func DetectRoots() []Root {
 func (c *Config) RefreshDetectedRoots() {
 	existing := make(map[string]Root, len(c.Roots))
 	for _, r := range c.Roots {
-		existing[strings.ToLower(r.Path)] = r
+		existing[compareKey(r.Path)] = r
 	}
 	for _, found := range DetectRoots() {
-		key := strings.ToLower(found.Path)
+		key := compareKey(found.Path)
 		if _, ok := existing[key]; ok {
 			continue
 		}
@@ -506,6 +637,14 @@ func pathsOverlap(a, b string) bool {
 	a = normalizeForCompare(a)
 	b = normalizeForCompare(b)
 	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+func compareKey(p string) string {
+	p = filepath.Clean(p)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(p)
+	}
+	return p
 }
 
 func normalizeForCompare(p string) string {

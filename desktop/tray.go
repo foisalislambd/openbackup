@@ -72,9 +72,12 @@ func (t *tray) stop() {
 }
 
 func (t *tray) onReady(ctx context.Context) {
+	// Hold the lock for the whole setup: the status poller calls
+	// setTrayState concurrently, and it must not read menu items that are
+	// still being assigned here.
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.started = true
-	t.mu.Unlock()
 
 	systray.SetIcon(icon("idle"))
 	systray.SetTitle("OpenBackup")
@@ -124,11 +127,14 @@ func (t *tray) onReady(ctx context.Context) {
 
 // show brings the window forward.
 func (t *tray) show() {
-	if t.ctx == nil {
+	t.mu.Lock()
+	ctx := t.ctx
+	t.mu.Unlock()
+	if ctx == nil {
 		return
 	}
-	wruntime.WindowShow(t.ctx)
-	wruntime.WindowUnminimise(t.ctx)
+	wruntime.WindowShow(ctx)
+	wruntime.WindowUnminimise(ctx)
 }
 
 // refreshLoop keeps the tooltip, icon and menu in step with the agent.

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/foisalislambd/openbackup/internal/hash"
@@ -24,14 +25,24 @@ import (
 type Client struct {
 	baseURL *url.URL
 	http    *http.Client
-	token   string
+	// token is atomic: SetToken (right after enrolment) races with in-flight
+	// requests from other goroutines, and Client promises concurrent use.
+	token atomic.Value // string
 
-	// MaxRetries bounds the retry loop for transient failures.
+	// MaxRetries bounds the retry loop for transient failures. Set before
+	// first use; mutating it concurrently with requests is not supported.
 	MaxRetries int
-	// Backoff is the initial retry delay, doubled per attempt.
+	// Backoff is the initial retry delay, doubled per attempt (capped).
 	Backoff time.Duration
 	// Limiter, when set, paces upload bytes.
 	Limiter Limiter
+}
+
+func (c *Client) deviceToken() string {
+	if v := c.token.Load(); v != nil {
+		return v.(string)
+	}
+	return ""
 }
 
 // Limiter paces outgoing bytes so backups never saturate a home connection.
@@ -128,12 +139,25 @@ func IsConnectivityError(msg string) bool {
 // NewClient builds a client for a server base URL such as
 // https://backup.example.com.
 func NewClient(baseURL, token string) (*Client, error) {
-	u, err := url.Parse(strings.TrimRight(baseURL, "/"))
+	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
 	if err != nil {
 		return nil, fmt.Errorf("api: invalid server URL: %w", err)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, fmt.Errorf("api: server URL must be http or https, got %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("api: server URL %q has no host", baseURL)
+	}
+	if u.User != nil {
+		// Credentials in the URL would be sent as Basic auth to whatever the
+		// URL (or a redirect from it) points at, and echoed by BaseURL/logs.
+		return nil, errors.New("api: server URL must not contain credentials")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		// Request paths are appended to the base; a query or fragment would
+		// corrupt every request URL built from it.
+		return nil, errors.New("api: server URL must not contain a query or fragment")
 	}
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
@@ -148,23 +172,48 @@ func NewClient(baseURL, token string) (*Client, error) {
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: 5 * time.Second,
+		// Bound the wait for response headers so a server (or middlebox)
+		// that accepts the connection and then says nothing cannot hang the
+		// agent forever when the caller's context has no deadline. Generous,
+		// because headers arrive after a chunk upload finishes on slow links.
+		ResponseHeaderTimeout: 10 * time.Minute,
 		ForceAttemptHTTP2:     true,
 	}
-	return &Client{
+	client := &Client{
 		baseURL: u,
 		http: &http.Client{
 			Transport: transport,
+			// Redirects: a same-origin redirect (http->https upgrade behind a
+			// proxy, a moved path) is legitimate; anything else would carry
+			// the device token and, on 307/308, the request body — chunk
+			// plaintext included — to a different origin or down to plaintext
+			// http. Go strips Authorization only for some cross-host cases
+			// (not subdomains), so enforce the origin here.
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return errors.New("api: too many redirects")
+				}
+				orig := via[0].URL
+				if req.URL.Host != orig.Host {
+					return fmt.Errorf("api: refusing cross-host redirect to %s", req.URL.Host)
+				}
+				if orig.Scheme == "https" && req.URL.Scheme != "https" {
+					return errors.New("api: refusing redirect that downgrades https to http")
+				}
+				return nil
+			},
 			// No global timeout: a single chunk upload on a slow link can take
 			// minutes, and per-request contexts already bound each call.
 		},
-		token:      token,
 		MaxRetries: 6,
 		Backoff:    time.Second,
-	}, nil
+	}
+	client.token.Store(token)
+	return client, nil
 }
 
 // SetToken updates the device credentials, used right after enrolment.
-func (c *Client) SetToken(token string) { c.token = token }
+func (c *Client) SetToken(token string) { c.token.Store(token) }
 
 // BaseURL returns the configured server URL.
 func (c *Client) BaseURL() string { return c.baseURL.String() }
@@ -207,6 +256,9 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, heade
 			if errors.As(lastErr, &apiErr) && apiErr.RetryAfter > 0 {
 				delay = apiErr.RetryAfter
 			}
+			if delay > 2*time.Minute {
+				delay = 2 * time.Minute
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -239,8 +291,8 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, heade
 		}
 		req.Header.Set("User-Agent", version.UserAgent())
 		req.Header.Set(HeaderProtocol, Version)
-		if c.token != "" {
-			req.Header.Set(HeaderDeviceToken, "Bearer "+c.token)
+		if tok := c.deviceToken(); tok != "" {
+			req.Header.Set(HeaderDeviceToken, "Bearer "+tok)
 		}
 		if body != nil {
 			req.ContentLength = int64(len(body))
@@ -297,8 +349,20 @@ func parseError(resp *http.Response) *APIError {
 		apiErr.Message = strings.TrimSpace(string(raw))
 	}
 	if v := resp.Header.Get("Retry-After"); v != "" {
-		if secs, err := strconv.Atoi(v); err == nil {
+		// Seconds form, clamped: a hostile or broken server must not park
+		// the agent for years (or overflow the duration) with one header.
+		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+			if secs > 300 {
+				secs = 300
+			}
 			apiErr.RetryAfter = time.Duration(secs) * time.Second
+		} else if when, err := http.ParseTime(v); err == nil {
+			if d := time.Until(when); d > 0 {
+				if d > 5*time.Minute {
+					d = 5 * time.Minute
+				}
+				apiErr.RetryAfter = d
+			}
 		}
 	}
 	return apiErr
@@ -328,7 +392,17 @@ func (c *Client) postJSON(ctx context.Context, method, path string, in, out any)
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	// Bound the decode: a hostile or broken server must not OOM the agent
+	// with an endless JSON body. 64 MiB is far above any legitimate page of
+	// entries this client requests.
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 64<<20))
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	if dec.More() {
+		return errors.New("api: trailing data in JSON response")
+	}
+	return nil
 }
 
 // Health checks server reachability and protocol compatibility.
@@ -369,6 +443,11 @@ func (c *Client) MissingChunks(ctx context.Context, digests []string) ([]string,
 	if len(digests) == 0 {
 		return nil, nil
 	}
+	for _, d := range digests {
+		if err := hash.Validate(d); err != nil {
+			return nil, fmt.Errorf("api: %w", err)
+		}
+	}
 	var out MissingChunksResponse
 	if err := c.postJSON(ctx, http.MethodPost, PathChunksMissing, MissingChunksRequest{Digests: digests}, &out); err != nil {
 		return nil, err
@@ -381,6 +460,12 @@ func (c *Client) MissingChunks(ctx context.Context, digests []string) ([]string,
 func (c *Client) PutChunk(ctx context.Context, digest string, blob []byte, plainLen int) error {
 	if err := hash.Validate(digest); err != nil {
 		return fmt.Errorf("api: %w", err)
+	}
+	if len(blob) == 0 {
+		return errors.New("api: refusing to upload an empty chunk blob")
+	}
+	if plainLen < 0 {
+		return fmt.Errorf("api: negative plaintext length %d", plainLen)
 	}
 	headers := map[string]string{
 		"Content-Type":      "application/octet-stream",
@@ -428,8 +513,18 @@ func (c *Client) GetChunk(ctx context.Context, digest string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	// Chunks are bounded by the policy max size; the limit guards against a
-	// hostile or broken server streaming forever.
-	return io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	// hostile or broken server streaming forever. Read one byte past it so
+	// an over-limit blob is an error, not a silently truncated chunk that
+	// fails decoding (or worse, hash verification) downstream.
+	const maxBlob = 64<<20 + 1<<20 // codec plaintext cap plus header/tag overhead
+	blob, err := io.ReadAll(io.LimitReader(resp.Body, maxBlob+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(blob) > maxBlob {
+		return nil, fmt.Errorf("api: chunk blob exceeds %d bytes", maxBlob)
+	}
+	return blob, nil
 }
 
 // StartSnapshot opens a snapshot and returns the id plus the kind the server
@@ -450,12 +545,12 @@ func (c *Client) StartSnapshot(ctx context.Context, req StartSnapshotRequest) (S
 
 // AddEntries appends a batch of entries to an open snapshot.
 func (c *Client) AddEntries(ctx context.Context, snapshotID string, req AddEntriesRequest) error {
-	return c.postJSON(ctx, http.MethodPost, PathSnapshots+"/"+snapshotID+PathSnapshotEntry, req, nil)
+	return c.postJSON(ctx, http.MethodPost, PathSnapshots+"/"+url.PathEscape(snapshotID)+PathSnapshotEntry, req, nil)
 }
 
 // CompleteSnapshot closes a snapshot.
 func (c *Client) CompleteSnapshot(ctx context.Context, snapshotID string, req CompleteSnapshotRequest) error {
-	return c.postJSON(ctx, http.MethodPost, PathSnapshots+"/"+snapshotID+PathSnapshotFinish, req, nil)
+	return c.postJSON(ctx, http.MethodPost, PathSnapshots+"/"+url.PathEscape(snapshotID)+PathSnapshotFinish, req, nil)
 }
 
 // ListSnapshots returns this device's snapshots, newest first.
@@ -522,7 +617,7 @@ func (c *Client) SnapshotEntries(ctx context.Context, snapshotID string, query E
 	if query.DirectOnly {
 		q.Set("children", "1")
 	}
-	path := PathSnapshots + "/" + snapshotID + PathSnapshotEntry
+	path := PathSnapshots + "/" + url.PathEscape(snapshotID) + PathSnapshotEntry
 	if len(q) > 0 {
 		path += "?" + q.Encode()
 	}

@@ -24,7 +24,8 @@ func reveal(path string) error {
 	if path == "" {
 		return errors.New("there is no folder to open")
 	}
-	if strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, "-") {
+	if strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, "//") ||
+		strings.HasPrefix(path, "-") {
 		return fmt.Errorf("cannot open %q", path)
 	}
 	info, err := os.Stat(path)
@@ -99,22 +100,28 @@ func singleInstance() (release func(), ok bool) {
 		exeBase = filepath.Base(exe)
 	}
 
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err == nil {
-		fmt.Fprintf(file, "%d\n%s\n", os.Getpid(), exeBase)
-		_ = file.Close()
-		return func() { _ = os.Remove(path) }, true
-	}
-
-	if !holderIsAlive(path) {
-		_ = os.Remove(path)
+	claim := func() (func(), bool) {
 		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			return func() {}, false
 		}
 		fmt.Fprintf(file, "%d\n%s\n", os.Getpid(), exeBase)
 		_ = file.Close()
-		return func() { _ = os.Remove(path) }, true
+		// Only remove the lock if it is still ours: a stale-lock takeover by
+		// a newer launch must not lose its lock when this process exits.
+		return func() {
+			if raw, err := os.ReadFile(path); err == nil &&
+				strings.HasPrefix(string(raw), fmt.Sprintf("%d\n", os.Getpid())) {
+				_ = os.Remove(path)
+			}
+		}, true
+	}
+	if release, ok := claim(); ok {
+		return release, true
+	}
+	if !holderIsAlive(path) {
+		_ = os.Remove(path)
+		return claim()
 	}
 	return func() {}, false
 }

@@ -2,6 +2,7 @@ package ignore
 
 import (
 	"path"
+	"sort"
 	"strings"
 )
 
@@ -100,14 +101,28 @@ type Project struct {
 func DetectProject(dir string, names []string) *Project {
 	var best *Project
 	for _, name := range names {
-		if m, ok := markers[name]; ok {
-			p := &Project{Root: dir, Kind: m.kind, Marker: name, Excluded: m.dirs, Reason: m.reason}
+		m, ok := markers[name]
+		if !ok && caseInsensitiveFS() {
+			// On Windows/macOS the marker may have been created with
+			// different casing ("Package.json"); the filesystem treats
+			// them as the same file, so detection must too.
+			for marker, mm := range markers {
+				if strings.EqualFold(marker, name) {
+					m, ok = mm, true
+					break
+				}
+			}
+		}
+		if ok {
+			// Copy the excluded list: it aliases the package-level marker
+			// table, and mergeProject appends to it.
+			p := &Project{Root: dir, Kind: m.kind, Marker: name, Excluded: append([]string(nil), m.dirs...), Reason: m.reason}
 			best = mergeProject(best, p)
 			continue
 		}
 		ext := strings.ToLower(path.Ext(name))
 		if m, ok := suffixMarkers[ext]; ok {
-			p := &Project{Root: dir, Kind: m.kind, Marker: name, Excluded: m.dirs, Reason: m.reason}
+			p := &Project{Root: dir, Kind: m.kind, Marker: name, Excluded: append([]string(nil), m.dirs...), Reason: m.reason}
 			best = mergeProject(best, p)
 		}
 	}
@@ -144,5 +159,6 @@ func MarkerNames() []string {
 	for ext := range suffixMarkers {
 		out = append(out, "*"+ext)
 	}
+	sort.Strings(out)
 	return out
 }

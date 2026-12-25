@@ -76,7 +76,7 @@ func (db *DB) ReconcileDeviceAlerts(ctx context.Context, userID string) error {
 	if err != nil {
 		return err
 	}
-	wanted := deviceAlerts(userID, devices, time.Duration(user.Policy.AlertAfterHours)*time.Hour, time.Now().UTC())
+	wanted := deviceAlerts(userID, devices, alertDuration(user.Policy.AlertAfterHours), time.Now().UTC())
 
 	open, err := db.ListOpenAlerts(ctx, userID)
 	if err != nil {
@@ -101,9 +101,13 @@ func (db *DB) ReconcileDeviceAlerts(ctx context.Context, userID string) error {
 			}
 			continue
 		}
+		// Upsert against the partial unique index so a concurrent reconcile
+		// cannot stack a duplicate open alert for the same device and kind.
 		if _, err := db.sql.ExecContext(ctx,
 			`INSERT INTO alerts (id, user_id, device_id, kind, level, message, opened_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			 VALUES (?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(user_id, device_id, kind) WHERE acked_at IS NULL
+			 DO UPDATE SET message = excluded.message, level = excluded.level`,
 			idgen.New(), userID, a.DeviceID, a.Kind, a.Level, a.Message, nowMillis()); err != nil {
 			return err
 		}
@@ -135,7 +139,9 @@ func (db *DB) RaiseIntegrityAlert(ctx context.Context, userID, message string) e
 	}
 	_, err = db.sql.ExecContext(ctx,
 		`INSERT INTO alerts (id, user_id, device_id, kind, level, message, opened_at)
-		 VALUES (?, ?, '', ?, 'bad', ?, ?)`,
+		 VALUES (?, ?, '', ?, 'bad', ?, ?)
+		 ON CONFLICT(user_id, device_id, kind) WHERE acked_at IS NULL
+		 DO UPDATE SET message = excluded.message, opened_at = excluded.opened_at`,
 		idgen.New(), userID, AlertIntegrity, message, nowMillis())
 	return err
 }

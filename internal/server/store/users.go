@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/foisalislambd/openbackup/internal/api"
 	"github.com/foisalislambd/openbackup/internal/idgen"
@@ -59,6 +60,9 @@ const defaultAlertAfterHours = 48
 // CreateUser inserts a user. Email comparison is case-insensitive because
 // treating Alice@ and alice@ as different accounts only ever confuses people.
 func (db *DB) CreateUser(ctx context.Context, email, passwordHash string, isAdmin bool) (*User, error) {
+	if normalizeEmail(email) == "" || passwordHash == "" {
+		return nil, ErrConflict
+	}
 	u := &User{
 		ID:           idgen.NewPrefixed("usr"),
 		Email:        normalizeEmail(email),
@@ -87,6 +91,9 @@ func (db *DB) CreateUser(ctx context.Context, email, passwordHash string, isAdmi
 // concurrent setup requests cannot both observe an empty users table and mint
 // two independent administrators.
 func (db *DB) CreateFirstUser(ctx context.Context, email, passwordHash string) (*User, error) {
+	if normalizeEmail(email) == "" || passwordHash == "" {
+		return nil, ErrConflict
+	}
 	u := &User{
 		ID:           idgen.NewPrefixed("usr"),
 		Email:        normalizeEmail(email),
@@ -180,7 +187,19 @@ func (db *DB) UpdateUserPassword(ctx context.Context, userID, passwordHash strin
 }
 
 // UpdateUserPolicy stores the account's dashboard-controlled settings.
+// Values are range-checked here, at the store boundary: a negative retention
+// window or an absurdly large one (which overflows time.Duration when the
+// planner multiplies it out) must never reach retention, where it would
+// delete snapshots the owner meant to keep.
 func (db *DB) UpdateUserPolicy(ctx context.Context, userID string, p UserPolicy) error {
+	if p.QuotaBytes < 0 || p.MaxUploadBytesPerSec < 0 ||
+		p.RetentionDays < 0 || p.RetentionDays > 36500 ||
+		p.KeepDaily < 0 || p.KeepDaily > 3650 ||
+		p.KeepWeekly < 0 || p.KeepWeekly > 520 ||
+		p.KeepMonthly < 0 || p.KeepMonthly > 1200 ||
+		p.AlertAfterHours < 0 || p.AlertAfterHours > 24*365 {
+		return ErrConflict
+	}
 	res, err := db.sql.ExecContext(ctx,
 		`UPDATE users SET retention_days = ?, quota_bytes = ?, max_upload_bytes_per_sec = ?,
 		 require_encryption = ?, keep_daily = ?, keep_weekly = ?, keep_monthly = ?,
@@ -193,6 +212,9 @@ func (db *DB) UpdateUserPolicy(ctx context.Context, userID string, p UserPolicy)
 // CreateSession stores a dashboard session. Only the hash of the token is
 // stored, so a database leak does not hand out live sessions.
 func (db *DB) CreateSession(ctx context.Context, userID, tokenHash, userAgent string, ttl time.Duration) error {
+	if tokenHash == "" || ttl <= 0 {
+		return ErrConflict
+	}
 	now := time.Now().UTC()
 	_, err := db.sql.ExecContext(ctx,
 		`INSERT INTO sessions (token_hash, user_id, created_at, expires_at, user_agent, session_id)
@@ -261,7 +283,7 @@ func (db *DB) SessionUser(ctx context.Context, tokenHash string) (*User, error) 
 	if err != nil {
 		return nil, err
 	}
-	if expires < nowMillis() {
+	if expires <= nowMillis() {
 		_ = db.DeleteSession(ctx, tokenHash)
 		return nil, ErrNotFound
 	}
@@ -289,7 +311,7 @@ func (db *DB) DeleteUserSessions(ctx context.Context, userID, keepTokenHash stri
 
 // DeleteExpiredSessions is called by the maintenance loop.
 func (db *DB) DeleteExpiredSessions(ctx context.Context) (int64, error) {
-	res, err := db.sql.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at < ?`, nowMillis())
+	res, err := db.sql.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= ?`, nowMillis())
 	if err != nil {
 		return 0, err
 	}
@@ -309,6 +331,9 @@ type JoinToken struct {
 
 // CreateJoinToken stores a hashed enrolment code.
 func (db *DB) CreateJoinToken(ctx context.Context, userID, codeHash, label string, ttl time.Duration) (*JoinToken, error) {
+	if codeHash == "" || ttl <= 0 {
+		return nil, ErrConflict
+	}
 	now := time.Now().UTC()
 	jt := &JoinToken{
 		CodeHash:  codeHash,
@@ -346,7 +371,7 @@ func (db *DB) ConsumeJoinToken(ctx context.Context, codeHash, deviceID string) (
 	if err != nil {
 		return "", err
 	}
-	if expires < nowMillis() {
+	if expires <= nowMillis() {
 		return "", ErrNotFound
 	}
 	res, err := tx.ExecContext(ctx,
@@ -392,10 +417,15 @@ func (db *DB) ListJoinTokens(ctx context.Context, userID string) ([]JoinToken, e
 	return out, rows.Err()
 }
 
-// DeleteExpiredJoinTokens removes stale codes.
+// DeleteExpiredJoinTokens removes stale codes. Used codes are kept for a
+// month as an enrolment audit trail, then pruned so the table cannot grow
+// without bound.
 func (db *DB) DeleteExpiredJoinTokens(ctx context.Context) (int64, error) {
 	res, err := db.sql.ExecContext(ctx,
-		`DELETE FROM join_tokens WHERE expires_at < ? AND used_at IS NULL`, nowMillis())
+		`DELETE FROM join_tokens
+		 WHERE (expires_at <= ? AND used_at IS NULL)
+		    OR (used_at IS NOT NULL AND used_at < ?)`,
+		nowMillis(), nowMillis()-int64(30*24*time.Hour/time.Millisecond))
 	if err != nil {
 		return 0, err
 	}
@@ -404,6 +434,12 @@ func (db *DB) DeleteExpiredJoinTokens(ctx context.Context) (int64, error) {
 
 // PutEscrow stores the passphrase-wrapped master key for an account.
 func (db *DB) PutEscrow(ctx context.Context, userID string, e api.Escrow) error {
+	// Refuse to overwrite a wrapped key with an empty or implausible one:
+	// that would silently destroy the only escrowed copy of the master key.
+	if e.KeyID == "" || len(e.WrappedKey) == 0 || len(e.WrappedKey) > 4096 ||
+		len(e.Salt) == 0 || len(e.Salt) > 4096 {
+		return ErrConflict
+	}
 	_, err := db.sql.ExecContext(ctx,
 		`INSERT INTO key_escrow (user_id, key_id, wrapped_key, salt, created_at) VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT(user_id) DO UPDATE SET key_id = excluded.key_id, wrapped_key = excluded.wrapped_key,
@@ -446,7 +482,12 @@ func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n]
+	// Cut on a rune boundary so stored text stays valid UTF-8.
+	s = s[:n]
+	for len(s) > 0 && !utf8.ValidString(s) {
+		s = s[:len(s)-1]
+	}
+	return s
 }
 
 // affected turns "UPDATE matched nothing" into ErrNotFound.

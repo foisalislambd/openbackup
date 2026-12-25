@@ -31,6 +31,32 @@ ADMIN_EMAIL="${OPENBACKUP_ADMIN_EMAIL:-}"
 say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
+# These values are written into .env and docker-compose.yml. Reject anything
+# with whitespace or quotes, which could inject extra settings into either.
+case "$PORT" in
+	'' | *[!0-9]*) die "OPENBACKUP_PORT must be a number (got: $PORT)" ;;
+esac
+if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+	die "OPENBACKUP_PORT must be between 1 and 65535 (got: $PORT)"
+fi
+case "$DIR" in
+	/*) ;;
+	*) die "OPENBACKUP_DIR must be an absolute path (got: $DIR)" ;;
+esac
+[ "$DIR" != "/" ] || die "OPENBACKUP_DIR must not be /"
+case "$IMAGE" in
+	*[[:space:]\"\']*) die "OPENBACKUP_IMAGE contains unexpected characters (got: $IMAGE)" ;;
+esac
+case "$PUBLIC_URL" in
+	*[[:space:]\"\']*) die "OPENBACKUP_PUBLIC_URL contains unexpected characters" ;;
+esac
+case "$ADMIN_EMAIL" in
+	*[[:space:]\"\']*) die "OPENBACKUP_ADMIN_EMAIL contains unexpected characters" ;;
+esac
+case "$REF" in
+	'' | -* | *[[:space:]]*) die "OPENBACKUP_REF must be a branch, tag or commit (got: $REF)" ;;
+esac
+
 # ---------------------------------------------------------------------------
 # Must be root: we may install Docker and open a firewall port
 # ---------------------------------------------------------------------------
@@ -176,25 +202,71 @@ random() {
 mkdir -p "$DIR"
 cd "$DIR"
 
+# Read one key from .env without sourcing it: the file holds a password and
+# is edited by hand, so treating it as shell code would execute whatever a
+# stray edit (or a copied snippet) put there, as root.
+env_get() {
+	awk -v key="$1" '
+		index($0, key "=") == 1 { value = substr($0, length(key) + 2) }
+		END { print value }' .env
+}
+
+# Set one key in .env, preserving the rest, via a temp file so an interrupted
+# write cannot truncate the file that holds the admin password.
+env_set() {
+	OB_ENV_KEY=$1 OB_ENV_VALUE=$2 awk '
+		BEGIN { key = ENVIRON["OB_ENV_KEY"]; value = ENVIRON["OB_ENV_VALUE"] }
+		index($0, key "=") == 1 {
+			if (!done) { print key "=" value; done = 1 }
+			next
+		}
+		{ print }
+		END { if (!done) print key "=" value }' .env >.env.tmp
+	chmod 600 .env.tmp
+	mv .env.tmp .env
+}
+
 if [ -f .env ]; then
 	say "Found an existing install in $DIR; keeping its settings."
-	# shellcheck disable=SC1091
-	. ./.env
-	admin_email="${OPENBACKUP_ADMIN_EMAIL:-}"
+	chmod 600 .env
+	admin_email=$(env_get OPENBACKUP_ADMIN_EMAIL)
 	admin_password=""
+	saved_public_url=$(env_get OPENBACKUP_PUBLIC_URL)
 	# Re-runs must honour the saved public URL (HTTPS domain), not only a
-	# one-shot OPENBACKUP_PUBLIC_URL on the command line.
-	PUBLIC_URL="${OPENBACKUP_PUBLIC_URL:-${PUBLIC_URL:-}}"
+	# one-shot OPENBACKUP_PUBLIC_URL on the command line — and when a new
+	# one is given, write it back, or the container keeps the old value
+	# while the port binding below follows the new one.
+	if [ -n "$PUBLIC_URL" ] && [ "$PUBLIC_URL" != "$saved_public_url" ]; then
+		env_set OPENBACKUP_PUBLIC_URL "$PUBLIC_URL"
+		say "Updated OPENBACKUP_PUBLIC_URL in $DIR/.env."
+	else
+		PUBLIC_URL="$saved_public_url"
+	fi
+	# Behind an HTTPS proxy the server must trust X-Forwarded-For; directly
+	# exposed it must not, or clients can spoof their address past the login
+	# rate limit. Keep the two in step with the public URL.
+	case "$PUBLIC_URL" in
+	https://* | HTTPS://*)
+		env_set OPENBACKUP_TRUST_PROXY true
+		;;
+	esac
 else
 	admin_email="${ADMIN_EMAIL:-admin@localhost}"
 	admin_password=$(random)
+	# Trust the proxy headers only when there is an HTTPS proxy in front.
+	# The default install is directly exposed on $PORT, where trusting
+	# X-Forwarded-For would let anyone spoof their address.
+	trust_proxy=false
+	case "$PUBLIC_URL" in
+	https://* | HTTPS://*) trust_proxy=true ;;
+	esac
 	{
 		echo "OPENBACKUP_PUBLIC_URL=${PUBLIC_URL}"
 		echo "OPENBACKUP_ADMIN_EMAIL=${admin_email}"
 		echo "OPENBACKUP_ADMIN_PASSWORD=${admin_password}"
-		echo "OPENBACKUP_TRUST_PROXY=true"
+		echo "OPENBACKUP_TRUST_PROXY=${trust_proxy}"
 		echo "OPENBACKUP_RETENTION_DAYS=30"
-	} > .env
+	} >.env
 	chmod 600 .env
 fi
 
@@ -252,9 +324,11 @@ else
 		git -C src checkout -q FETCH_HEAD
 	else
 		rm -rf src
-		git clone --depth 1 --branch "$REF" "$REPO" src 2>/dev/null || {
-			git clone --depth 1 "$REPO" src
-			git -C src checkout -q "$REF" 2>/dev/null || true
+		git clone --depth 1 --branch "$REF" -- "$REPO" src 2>/dev/null || {
+			rm -rf src
+			git clone --depth 1 -- "$REPO" src
+			git -C src fetch --depth 1 origin "$REF" || die "could not fetch $REF from $REPO"
+			git -C src checkout -q FETCH_HEAD || die "could not check out $REF"
 		}
 	fi
 	IMAGE="foisalislambd/openbackup:local"
@@ -301,6 +375,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    stop_grace_period: 35s
 
 volumes:
   openbackup-data:
@@ -325,6 +400,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    stop_grace_period: 35s
 
 volumes:
   openbackup-data:
@@ -356,10 +432,15 @@ done
 detect_ip() {
 	if have curl; then
 		ip=$(curl -4 -fsS --max-time 3 https://ifconfig.me 2>/dev/null || true)
-		if [ -n "$ip" ]; then
+		# Only print it if it is shaped like an IPv4 address: the response
+		# is third-party text going straight to the user's terminal.
+		case "$ip" in
+		*[!0-9.]* | .* | *. | *..*) ;;
+		*.*.*.*)
 			printf '%s' "$ip"
 			return 0
-		fi
+			;;
+		esac
 	fi
 	hostname -I 2>/dev/null | awk '{print $1}'
 }
@@ -395,9 +476,12 @@ say ""
 say "       Windows: download the installer from GitHub Releases"
 say ""
 if [ -z "$PUBLIC_URL" ]; then
-	say "  Tip: for use over the internet, point a domain at this VPS, put HTTPS"
-	say "  in front (Caddy/nginx), set OPENBACKUP_PUBLIC_URL in ${DIR}/.env, then:"
-	say "    cd ${DIR} && ${compose} up -d"
+	say "  Warning: this address is plain HTTP. Anyone on the network path can"
+	say "  read sign-ins and device tokens. For use over the internet, point a"
+	say "  domain at this VPS, put HTTPS in front (Caddy/nginx), then re-run"
+	say "  this installer with OPENBACKUP_PUBLIC_URL=https://your-domain — it"
+	say "  updates ${DIR}/.env, binds the port to localhost, and enables"
+	say "  OPENBACKUP_TRUST_PROXY for the proxy."
 	say ""
 fi
 if [ "$use_build" = 1 ]; then

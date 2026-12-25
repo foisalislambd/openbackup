@@ -29,8 +29,7 @@ const maxEntriesPerRequest = 2000
 // handleEnroll exchanges a join code for device credentials.
 func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	var req api.EnrollRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "", "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	code := idgen.NormalizeJoinCode(req.JoinToken)
@@ -38,11 +37,28 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "", "join code is required")
 		return
 	}
+	// Validate everything that can be validated before the single-use code
+	// is consumed: a malformed request must not burn a valid code.
+	if len(req.JoinToken) > 128 || len(req.DeviceName) > 256 || len(req.Hostname) > 256 ||
+		len(req.Platform) > 32 || len(req.OSVersion) > 128 || len(req.AgentVersion) > 128 ||
+		len(req.KeyID) > 128 {
+		writeError(w, http.StatusBadRequest, "", "enrolment field too large")
+		return
+	}
+	if strings.ContainsAny(req.DeviceName+req.Hostname, "\x00\r\n") {
+		writeError(w, http.StatusBadRequest, "", "device name contains invalid characters")
+		return
+	}
 	// Enrolment guesses are rate limited per source address: join codes are
 	// short enough to be worth guessing otherwise.
 	if !s.loginLimiter.Allow("enroll:" + s.clientIP(r)) {
 		w.Header().Set("Retry-After", "900")
 		writeError(w, http.StatusTooManyRequests, api.CodeRateLimited, "too many enrolment attempts, try again later")
+		return
+	}
+	token, err := idgen.Secret(32)
+	if err != nil {
+		writeStoreError(w, err)
 		return
 	}
 
@@ -65,13 +81,18 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	// If the account already has an encryption key, a device arriving with a
 	// different one would write blobs the other devices cannot read. Refuse now
 	// rather than discovering it at restore time.
+	// NOTE: the code is already consumed at this point, because the store has
+	// no "peek at a join token" operation. A refused enrolment therefore
+	// needs a fresh code; see the audit report.
 	if escrow != nil && req.KeyID != "" && escrow.KeyID != req.KeyID {
 		writeError(w, http.StatusConflict, api.CodeKeyMismatch,
 			"this account already uses a different encryption key; enter the account passphrase to reuse it")
 		return
 	}
 
-	token, err := idgen.Secret(32)
+	// Resolve the policy before creating the device: a failure after
+	// CreateDevice would leave a device whose token was never delivered.
+	policy, err := s.policyFor(r, userID)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -99,11 +120,6 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	}
 	s.loginLimiter.Reset("enroll:" + s.clientIP(r))
 
-	policy, err := s.policyFor(r, userID)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
 	s.log.Info("device enrolled", "device", device.ID, "user", userID, "platform", req.Platform, "name", name)
 	writeJSON(w, http.StatusOK, api.EnrollResponse{
 		DeviceID:    device.ID,
@@ -167,14 +183,13 @@ func (s *Server) handleDeviceSelf(w http.ResponseWriter, r *http.Request, device
 
 func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, device *store.Device) {
 	var req api.HeartbeatRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "", "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	// A successful heartbeat means the device can reach us. Sticky DNS/dial
 	// errors from an older agent build would otherwise keep the dashboard red
 	// even while uploads succeed again.
-	sanitizeHeartbeatConnectivity(&req)
+	sanitizeHeartbeat(&req)
 	if err := s.db.TouchDevice(r.Context(), device.ID, req); err != nil {
 		writeStoreError(w, err)
 		return
@@ -191,9 +206,39 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, device 
 	})
 }
 
-// sanitizeHeartbeatConnectivity drops stale network errors once the agent is
-// talking to us again. Quota and other permanent failures are left alone.
-func sanitizeHeartbeatConnectivity(req *api.HeartbeatRequest) {
+// sanitizeHeartbeat clamps heartbeat fields to sane ranges before they are
+// stored and shown in the dashboard, and drops stale network errors once the
+// agent is talking to us again. Quota and other permanent failures are left
+// alone. Unknown future states are truncated, not rejected, so an older
+// server keeps working with a newer agent.
+func sanitizeHeartbeat(req *api.HeartbeatRequest) {
+	if len(req.State) > 32 {
+		req.State = req.State[:32]
+	}
+	if len(req.AgentVersion) > 128 {
+		req.AgentVersion = req.AgentVersion[:128]
+	}
+	if len(req.OSVersion) > 128 {
+		req.OSVersion = req.OSVersion[:128]
+	}
+	if req.BatteryPct < 0 {
+		req.BatteryPct = 0
+	}
+	if req.BatteryPct > 100 {
+		req.BatteryPct = 100
+	}
+	if req.CPUPercent < 0 {
+		req.CPUPercent = 0
+	}
+	if req.CPUPercent > 10000 {
+		req.CPUPercent = 10000
+	}
+	for _, field := range []*int64{&req.QueuedFiles, &req.QueuedBytes, &req.UploadedBytes,
+		&req.MemoryBytes, &req.FilesDone, &req.FilesTotal} {
+		if *field < 0 {
+			*field = 0
+		}
+	}
 	if api.IsConnectivityError(req.LastError) {
 		req.LastError = ""
 	}
@@ -216,6 +261,14 @@ func (s *Server) queueCommand(deviceID string, cmd api.Command) {
 	s.commands[deviceID] = append(queue, cmd)
 }
 
+// clearCommands drops pending commands for a device that no longer exists,
+// so the in-memory queue map cannot grow by one entry per removed device.
+func (s *Server) clearCommands(deviceID string) {
+	s.commandsMu.Lock()
+	delete(s.commands, deviceID)
+	s.commandsMu.Unlock()
+}
+
 // takeCommands drains the queue for a device.
 func (s *Server) takeCommands(deviceID string) []api.Command {
 	s.commandsMu.Lock()
@@ -230,8 +283,7 @@ func (s *Server) takeCommands(deviceID string) []api.Command {
 
 func (s *Server) handleMissingChunks(w http.ResponseWriter, r *http.Request, device *store.Device) {
 	var req api.MissingChunksRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "", "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	if len(req.Digests) > maxDigestsPerRequest {
@@ -241,7 +293,7 @@ func (s *Server) handleMissingChunks(w http.ResponseWriter, r *http.Request, dev
 	}
 	for _, d := range req.Digests {
 		if err := hash.Validate(d); err != nil {
-			writeError(w, http.StatusBadRequest, "", "malformed digest: "+d)
+			writeError(w, http.StatusBadRequest, "", "malformed digest")
 			return
 		}
 	}
@@ -262,7 +314,33 @@ func (s *Server) handlePutChunk(w http.ResponseWriter, r *http.Request, device *
 	if _, exists := s.blobs.Has(r.Context(), digest); exists {
 		// Idempotent: the agent may be retrying after a timeout that actually
 		// succeeded, or another device may have uploaded the same content.
-		if err := s.registerChunk(r, device.UserID, digest, nil); err != nil {
+		// The blob being present is not a free pass, though: registering it
+		// to this account is new accounting, so the quota applies, and an
+		// account that requires encryption must not acquire a plaintext
+		// blob just because another account uploaded it first.
+		if err := s.checkQuota(r, device.UserID); err != nil {
+			writeQuota(w, err)
+			return
+		}
+		plainLen := int64(-1)
+		encrypted := false
+		if s.requiresEncryption(r, device) {
+			blob, err := s.blobs.Get(r.Context(), digest)
+			if err != nil {
+				writeStoreError(w, err)
+				return
+			}
+			encrypted = codec.IsEncrypted(blob)
+			if !encrypted {
+				writeError(w, http.StatusBadRequest, api.CodeEncryptionRequired,
+					"this account only accepts end-to-end encrypted backups")
+				return
+			}
+			if claimed, err := codec.DeclaredPlainLen(blob); err == nil {
+				plainLen = int64(claimed)
+			}
+		}
+		if err := s.registerChunk(r, device.UserID, digest, encrypted, plainLen); err != nil {
 			writeStoreError(w, err)
 			return
 		}
@@ -285,7 +363,7 @@ func (s *Server) handlePutChunk(w http.ResponseWriter, r *http.Request, device *
 	blob, cleanup, err := readUpload(r.Body, r.ContentLength, s.cfg.MaxChunkBytes)
 	defer cleanup()
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "", "could not read request body")
+		writeUploadReadError(w, err)
 		return
 	}
 	if len(blob) == 0 {
@@ -311,6 +389,7 @@ func (s *Server) handlePutChunk(w http.ResponseWriter, r *http.Request, device *
 		return
 	}
 
+	plainLen := plainCharge
 	// Verify content addressing whenever possible. For unencrypted blobs the
 	// server can decode and re-hash, which catches a broken agent or a corrupt
 	// proxy before the data is committed. Encrypted blobs carry their own AEAD
@@ -318,13 +397,14 @@ func (s *Server) handlePutChunk(w http.ResponseWriter, r *http.Request, device *
 	if !codec.IsEncrypted(blob) {
 		plain, err := s.codec.Decode(blob)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "", "chunk could not be decoded: "+err.Error())
+			writeError(w, http.StatusBadRequest, "", "chunk could not be decoded")
 			return
 		}
 		if !store.VerifyDigest(digest, plain) {
 			writeError(w, http.StatusBadRequest, "", "chunk content does not match its digest")
 			return
 		}
+		plainLen = int64(len(plain))
 		if int64(len(plain)) > plainCharge {
 			release, held, err = s.widenAdmission(r.Context(), release, held, int64(len(blob)), int64(len(plain)))
 			if err != nil {
@@ -345,7 +425,7 @@ func (s *Server) handlePutChunk(w http.ResponseWriter, r *http.Request, device *
 		writeStoreError(w, err)
 		return
 	}
-	if err := s.registerChunk(r, device.UserID, digest, blob); err != nil {
+	if err := s.registerChunk(r, device.UserID, digest, codec.IsEncrypted(blob), plainLen); err != nil {
 		writeStoreError(w, err)
 		return
 	}
@@ -371,6 +451,10 @@ func (s *Server) handlePutChunkBatch(w http.ResponseWriter, r *http.Request, dev
 	if bodyLimit < limit {
 		bodyLimit = limit
 	}
+	if err := s.checkQuota(r, device.UserID); err != nil {
+		writeQuota(w, err)
+		return
+	}
 	release, held, err := s.admitUpload(r, bodyLimit)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "", "server is busy")
@@ -380,13 +464,21 @@ func (s *Server) handlePutChunkBatch(w http.ResponseWriter, r *http.Request, dev
 
 	body, cleanup, err := readUpload(r.Body, r.ContentLength, bodyLimit)
 	defer cleanup()
-	if err != nil || len(body) == 0 {
+	if err != nil {
+		writeUploadReadError(w, err)
+		return
+	}
+	if len(body) == 0 {
 		writeError(w, http.StatusBadRequest, "", "could not read request body")
 		return
 	}
 	blobs, err := api.ReadChunkBatch(bytes.NewReader(body), int(limit))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "", err.Error())
+		writeError(w, http.StatusBadRequest, "", "malformed chunk batch")
+		return
+	}
+	if len(blobs) == 0 {
+		writeError(w, http.StatusBadRequest, "", "empty chunk batch")
 		return
 	}
 	var plainSum int64
@@ -414,28 +506,34 @@ func (s *Server) handlePutChunkBatch(w http.ResponseWriter, r *http.Request, dev
 		writeUploadAdmission(w, err)
 		return
 	}
-	if err := s.checkQuota(r, device.UserID); err != nil {
-		writeQuota(w, err)
-		return
-	}
 
 	parts := make([]store.BlobPart, 0, len(blobs))
 	rows := make([]store.ChunkRegistration, 0, len(blobs))
+	seen := make(map[string]struct{}, len(blobs))
 	for _, blob := range blobs {
 		if len(blob.Blob) == 0 {
 			writeError(w, http.StatusBadRequest, "", "empty chunk")
 			return
 		}
+		if _, dup := seen[blob.Digest]; dup {
+			// A repeated digest in one batch is stored and registered
+			// once; counting it twice would inflate the usage cache.
+			continue
+		}
+		seen[blob.Digest] = struct{}{}
+		claimed, _ := codec.DeclaredPlainLen(blob.Blob)
+		plainLen := int64(claimed)
 		if !codec.IsEncrypted(blob.Blob) {
 			plain, err := s.codec.Decode(blob.Blob)
 			if err != nil {
-				writeError(w, http.StatusBadRequest, "", "chunk could not be decoded: "+err.Error())
+				writeError(w, http.StatusBadRequest, "", "chunk could not be decoded")
 				return
 			}
 			if !store.VerifyDigest(blob.Digest, plain) {
 				writeError(w, http.StatusBadRequest, "", "chunk content does not match its digest")
 				return
 			}
+			plainLen = int64(len(plain))
 			if s.requiresEncryption(r, device) {
 				writeError(w, http.StatusBadRequest, api.CodeEncryptionRequired,
 					"this account only accepts end-to-end encrypted backups")
@@ -443,7 +541,6 @@ func (s *Server) handlePutChunkBatch(w http.ResponseWriter, r *http.Request, dev
 			}
 		}
 		parts = append(parts, store.BlobPart{Digest: blob.Digest, Data: blob.Blob})
-		plainLen := int64(blob.PlainLen)
 		if plainLen <= 0 {
 			plainLen = int64(len(blob.Blob))
 		}
@@ -488,7 +585,7 @@ func writeUploadAdmission(w http.ResponseWriter, err error) {
 
 func writeQuota(w http.ResponseWriter, err error) {
 	if errors.Is(err, store.ErrDiskFull) {
-		writeError(w, http.StatusInsufficientStorage, "", err.Error())
+		writeError(w, http.StatusInsufficientStorage, "", "not enough free disk space")
 		return
 	}
 	writeError(w, http.StatusInsufficientStorage, api.CodeQuotaExceeded, err.Error())
@@ -554,16 +651,32 @@ func (s *Server) requiresEncryption(r *http.Request, device *store.Device) bool 
 	return user.Policy.RequireEncryption
 }
 
-// registerChunk records chunk metadata, deriving sizes from the blob when it is
-// available and from the header hint otherwise.
-func (s *Server) registerChunk(r *http.Request, userID, digest string, blob []byte) error {
+// registerChunk records chunk metadata. plainLen is the server's own
+// measurement (decoded length, or the blob header's claim for encrypted
+// blobs), never the caller's header hint: a lying hint used to be stored
+// verbatim and skewed every usage figure derived from it. A negative
+// plainLen means "unknown" and falls back to the stored size.
+func (s *Server) registerChunk(r *http.Request, userID, digest string, encrypted bool, plainLen int64) error {
 	stored, _ := s.blobs.Has(r.Context(), digest)
-	plainLen, _ := strconv.ParseInt(r.Header.Get(api.HeaderChunkPlainLen), 10, 64)
-	if plainLen <= 0 {
+	if plainLen < 0 {
 		plainLen = stored
 	}
-	encrypted := len(blob) > 0 && codec.IsEncrypted(blob)
 	return s.db.RegisterChunk(r.Context(), userID, digest, stored, plainLen, encrypted)
+}
+
+// writeUploadReadError distinguishes an oversized upload (413, do not retry
+// as-is) from a truncated or unreadable body (400).
+func writeUploadReadError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errBodyTooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge, "", "chunk exceeds the maximum upload size")
+		return
+	}
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeError(w, http.StatusRequestEntityTooLarge, "", "chunk exceeds the maximum upload size")
+		return
+	}
+	writeError(w, http.StatusBadRequest, "", "could not read request body")
 }
 
 func (s *Server) handleGetChunk(w http.ResponseWriter, r *http.Request, device *store.Device) {
@@ -603,13 +716,33 @@ func (s *Server) handleGetChunk(w http.ResponseWriter, r *http.Request, device *
 
 func (s *Server) handleStartSnapshot(w http.ResponseWriter, r *http.Request, device *store.Device) {
 	var req api.StartSnapshotRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "", "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	if device.KeyID != "" && req.KeyID != "" && device.KeyID != req.KeyID {
 		writeError(w, http.StatusConflict, api.CodeKeyMismatch, "encryption key does not match the enrolled key")
 		return
+	}
+	if req.Kind != "" && req.Kind != api.SnapshotFull && req.Kind != api.SnapshotDelta {
+		writeError(w, http.StatusBadRequest, "", "unknown snapshot kind")
+		return
+	}
+	if len(req.Roots) > 64 || len(req.KeyID) > 128 || len(req.ParentID) > 128 {
+		writeError(w, http.StatusBadRequest, "", "snapshot request field too large")
+		return
+	}
+	for _, root := range req.Roots {
+		if len(root.Name) > 128 || len(root.Path) > 4096 {
+			writeError(w, http.StatusBadRequest, "", "snapshot root too large")
+			return
+		}
+	}
+	// StartedAt drives retention and ordering. A device clock set years
+	// ahead would make its snapshots immortal; one set years back would
+	// expire them on arrival. Clamp implausible values to server time.
+	if now := time.Now().UTC(); !req.StartedAt.IsZero() &&
+		(req.StartedAt.After(now.Add(24*time.Hour)) || req.StartedAt.Before(now.AddDate(-10, 0, 0))) {
+		req.StartedAt = now
 	}
 	id, kind, parentID, err := s.db.StartSnapshot(r.Context(), device.UserID, device.ID, req)
 	if err != nil {
@@ -623,6 +756,14 @@ func (s *Server) handleStartSnapshot(w http.ResponseWriter, r *http.Request, dev
 	})
 }
 
+// maxDeletedPerRequest bounds a delta's deletion list, like entries.
+const maxDeletedPerRequest = 2000
+
+// maxChunksPerEntry bounds one file's chunk list. At the 256 KiB minimum
+// chunk size this still allows a 16 GiB file, double the agent's default
+// per-file cap.
+const maxChunksPerEntry = 65536
+
 func (s *Server) handleAddEntries(w http.ResponseWriter, r *http.Request, device *store.Device) {
 	snapshotID := r.PathValue("id")
 	if err := s.assertSnapshotOwner(r, device, snapshotID); err != nil {
@@ -630,8 +771,7 @@ func (s *Server) handleAddEntries(w http.ResponseWriter, r *http.Request, device
 		return
 	}
 	var req api.AddEntriesRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "", "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	if len(req.Entries) > maxEntriesPerRequest {
@@ -639,10 +779,45 @@ func (s *Server) handleAddEntries(w http.ResponseWriter, r *http.Request, device
 			"too many entries in one batch; send at most "+strconv.Itoa(maxEntriesPerRequest))
 		return
 	}
+	if len(req.Deleted) > maxDeletedPerRequest {
+		writeError(w, http.StatusRequestEntityTooLarge, "",
+			"too many deletions in one batch; send at most "+strconv.Itoa(maxDeletedPerRequest))
+		return
+	}
+	for _, p := range req.Deleted {
+		if len(p) > 4096 {
+			writeError(w, http.StatusBadRequest, "", "deleted path too long")
+			return
+		}
+	}
 	for _, e := range req.Entries {
+		switch e.Type {
+		case api.EntryFile, api.EntryDir, api.EntrySymlink:
+		default:
+			writeError(w, http.StatusBadRequest, "", "unknown entry type")
+			return
+		}
+		if len(e.Path) > 4096 || len(e.LinkTarget) > 4096 {
+			writeError(w, http.StatusBadRequest, "", "entry path too long")
+			return
+		}
+		if e.Size < 0 {
+			writeError(w, http.StatusBadRequest, "", "entry size must not be negative")
+			return
+		}
+		if e.Digest != "" {
+			if err := hash.Validate(e.Digest); err != nil {
+				writeError(w, http.StatusBadRequest, "", "entry has a malformed file digest")
+				return
+			}
+		}
+		if len(e.Chunks) > maxChunksPerEntry {
+			writeError(w, http.StatusRequestEntityTooLarge, "", "entry has too many chunks")
+			return
+		}
 		for _, d := range e.Chunks {
 			if err := hash.Validate(d); err != nil {
-				writeError(w, http.StatusBadRequest, "", "entry "+e.Path+" has a malformed chunk digest")
+				writeError(w, http.StatusBadRequest, "", "entry has a malformed chunk digest")
 				return
 			}
 		}
@@ -661,11 +836,34 @@ func (s *Server) handleCompleteSnapshot(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	var req api.CompleteSnapshotRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "", "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
+	for _, field := range []*int64{&req.FileCount, &req.DirCount, &req.TotalBytes,
+		&req.UploadedBytes, &req.SkippedCount} {
+		if *field < 0 {
+			*field = 0
+		}
+	}
+	if len(req.Error) > 1024 {
+		req.Error = req.Error[:1024]
+	}
+	if now := time.Now().UTC(); !req.CompletedAt.IsZero() &&
+		(req.CompletedAt.After(now.Add(24*time.Hour)) || req.CompletedAt.Before(now.AddDate(-10, 0, 0))) {
+		req.CompletedAt = now
+	}
 	if req.Error == "" {
+		// The audit reads and decodes every referenced blob. Bound how many
+		// run at once so a fleet finishing together cannot pin unbounded
+		// memory; waiting respects the agent's connection.
+		if s.auditSem != nil {
+			select {
+			case s.auditSem <- struct{}{}:
+				defer func() { <-s.auditSem }()
+			case <-r.Context().Done():
+				return
+			}
+		}
 		problem, err := s.auditSnapshotBlobs(r.Context(), snapshotID)
 		if err != nil {
 			writeStoreError(w, err)
@@ -680,9 +878,15 @@ func (s *Server) handleCompleteSnapshot(w http.ResponseWriter, r *http.Request, 
 			writeError(w, http.StatusConflict, "", "snapshot is not open")
 			return
 		}
-		// A failed completion is a real answer, not a server fault: the snapshot
-		// was recorded as failed and the agent should report why to the user.
-		writeError(w, http.StatusUnprocessableEntity, "", err.Error())
+		if req.Error != "" {
+			// A failed completion is a real answer, not a server fault: the
+			// snapshot was recorded as failed and the agent should report
+			// why to the user. The store's message is not reflected; the
+			// reason the agent itself supplied (or the audit found) is.
+			writeError(w, http.StatusUnprocessableEntity, "", "snapshot marked failed: "+req.Error)
+			return
+		}
+		writeStoreError(w, err)
 		return
 	}
 	s.invalidateUsage(device.UserID)
@@ -707,6 +911,10 @@ func (s *Server) handleAgentTree(w http.ResponseWriter, r *http.Request, device 
 		writeStoreError(w, err)
 		return
 	}
+	if len(r.URL.Query().Get("prefix")) > 4096 || len(r.URL.Query().Get("cursor")) > 4096 {
+		writeError(w, http.StatusBadRequest, "", "prefix or cursor too long")
+		return
+	}
 	entries, next, err := s.db.Tree(r.Context(), snapshotID, treeQuery(r))
 	if err != nil {
 		writeStoreError(w, err)
@@ -722,6 +930,10 @@ func (s *Server) handleAgentFileVersions(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusBadRequest, "", "path is required")
 		return
 	}
+	if len(path) > 4096 {
+		writeError(w, http.StatusBadRequest, "", "path too long")
+		return
+	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	versions, err := s.db.FileVersions(r.Context(), device.UserID, path, device.ID, limit)
 	if err != nil {
@@ -733,12 +945,17 @@ func (s *Server) handleAgentFileVersions(w http.ResponseWriter, r *http.Request,
 
 func (s *Server) handlePutEscrow(w http.ResponseWriter, r *http.Request, device *store.Device) {
 	var req api.Escrow
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "", "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	if req.KeyID == "" || len(req.WrappedKey) == 0 || len(req.Salt) == 0 {
 		writeError(w, http.StatusBadRequest, "", "key_id, wrapped_key and salt are required")
+		return
+	}
+	// A wrapped key and its salt are a few hundred bytes. Anything vastly
+	// larger is not key material, just database filler.
+	if len(req.KeyID) > 128 || len(req.WrappedKey) > 8192 || len(req.Salt) > 1024 {
+		writeError(w, http.StatusBadRequest, "", "key escrow field too large")
 		return
 	}
 	existing, err := s.db.Escrow(r.Context(), device.UserID)
@@ -771,12 +988,33 @@ func (s *Server) handleGetEscrow(w http.ResponseWriter, r *http.Request, device 
 
 func (s *Server) handleAgentEvents(w http.ResponseWriter, r *http.Request, device *store.Device) {
 	var req api.EventsRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "", "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	if len(req.Events) > 500 {
-		req.Events = req.Events[:500]
+		// Refuse rather than silently drop the tail: the agent believes
+		// these events were recorded.
+		writeError(w, http.StatusRequestEntityTooLarge, "", "too many events in one batch; send at most 500")
+		return
+	}
+	now := time.Now().UTC()
+	for i := range req.Events {
+		e := &req.Events[i]
+		if len(e.Level) > 16 {
+			e.Level = e.Level[:16]
+		}
+		if len(e.Message) > 1024 {
+			e.Message = e.Message[:1024]
+		}
+		if len(e.Path) > 1024 {
+			e.Path = e.Path[:1024]
+		}
+		if len(e.Reason) > 256 {
+			e.Reason = e.Reason[:256]
+		}
+		if e.At.After(now.Add(24 * time.Hour)) {
+			e.At = now
+		}
 	}
 	if err := s.db.AddEvents(r.Context(), device.UserID, device.ID, req.Events); err != nil {
 		writeStoreError(w, err)

@@ -7,11 +7,14 @@ dist/
 data/
 *.exe
 
-# Node and Next output. The image runs `npm ci` and `next build` itself, so a
-# local install here would only slow the upload down and risk a stale export.
+# Node output. The image runs `npm ci` and the Vite build itself, so a local
+# install here would only slow the upload down and risk a stale export.
 web/node_modules/
-web/.next/
-web/out/
+web/dist/
+desktop/
+docs/
+scripts/bench
+scripts/soak
 
 # The embedded copy is produced by the web build stage.
 internal/server/web/dist/*
@@ -20,8 +23,18 @@ internal/server/web/dist/*
 *.db
 *.db-shm
 *.db-wal
+# Environment files and key material never belong in a build context, even
+# though only the final stage ships: build cache is still a copy.
 .env
-.env.local
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+secrets.yaml
+secrets.yml
 .DS_Store
 Thumbs.db
 .idea/

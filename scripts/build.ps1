@@ -59,8 +59,13 @@ function Read-OpenBackupVersion {
 }
 
 $bare = Read-OpenBackupVersion
+# The version is interpolated into -ldflags as one argument; reject anything
+# that is not plain semver rather than letting it split into extra flags.
+if ($bare -notmatch '^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$') {
+    throw "VERSION.md does not contain a valid semver: $bare"
+}
 $version = "v$bare"
-$commit = try { (git rev-parse --short HEAD 2>$null) } catch { 'unknown' }
+$commit = try { (git rev-parse --short=7 HEAD 2>$null) } catch { 'unknown' }
 if (-not $commit) { $commit = 'unknown' }
 $date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 
@@ -74,12 +79,11 @@ if (-not $SkipWeb) {
     Step "Building the dashboard"
     Push-Location (Join-Path $root 'web')
     try {
-        if (Test-Path 'node_modules') {
-            npm install --no-audit --no-fund
-        } else {
-            npm ci --no-audit --no-fund
-        }
-        if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
+        # Always npm ci: npm install can rewrite package-lock.json and build
+        # against versions nobody reviewed, which is the opposite of what a
+        # release build should do.
+        npm ci --no-audit --no-fund
+        if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
         npm run build
         if ($LASTEXITCODE -ne 0) { throw "vite build failed" }
     } finally {
@@ -91,7 +95,7 @@ if (-not $SkipWeb) {
     # Wiping and recreating the directory is the only way to be certain a stale
     # asset from an earlier build is gone.
     if (Test-Path -LiteralPath $webDist) {
-        cmd /c "rd /s /q `"$webDist`"" | Out-Null
+        Remove-Item -LiteralPath $webDist -Recurse -Force
         if (Test-Path -LiteralPath $webDist) { throw "could not clear $webDist" }
     }
     [System.IO.Directory]::CreateDirectory($webDist) | Out-Null
@@ -131,7 +135,8 @@ if ($Desktop -or $Installer) {
         $wailsJson = Get-Content $wailsJsonPath -Raw | ConvertFrom-Json
         if (-not $wailsJson.info) { $wailsJson | Add-Member -NotePropertyName info -NotePropertyValue (@{}) }
         $wailsJson.info.productVersion = $productVersion
-        ($wailsJson | ConvertTo-Json -Depth 10) + "`n" | Set-Content -Path $wailsJsonPath -NoNewline
+        ($wailsJson | ConvertTo-Json -Depth 10) + "`n" |
+            Set-Content -LiteralPath $wailsJsonPath -NoNewline -Encoding utf8
         Write-Host "  wails productVersion=$productVersion"
 
         # Wails runs the frontend build itself, per desktop/wails.json.

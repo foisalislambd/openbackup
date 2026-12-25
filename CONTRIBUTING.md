@@ -99,7 +99,7 @@ and that must stay true — it is why the SQLite driver is a pure-Go one.
 ## Before you open a pull request
 
 ```bash
-make check      # gofmt, go vet, tests: what CI runs
+make check      # gofmt, go vet, tests: the local subset of CI
 ```
 
 Then, for anything that touches the agent or the wire protocol, do the thing that
@@ -111,7 +111,8 @@ actually matters:
 
 CI covers Linux, macOS and Windows, the race detector, cross-compilation for
 every release target, the dashboard's types and lint, the desktop app on Windows
-and Linux, and a container smoke test. It is thorough, but it cannot tell you
+and Linux (vet, tests, frontend typecheck and lint), shellcheck on the
+installers, and a container smoke test with a real backup/restore round trip. It is thorough, but it cannot tell you
 whether a restore produced the right bytes.
 
 ## Container image releases

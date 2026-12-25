@@ -45,8 +45,11 @@ services:
       OPENBACKUP_ADMIN_PASSWORD: ${OPENBACKUP_ADMIN_PASSWORD:-}
 
       # Required when running behind a reverse proxy, so rate limiting and logs
-      # see the real client address rather than the proxy's.
-      OPENBACKUP_TRUST_PROXY: ${OPENBACKUP_TRUST_PROXY:-true}
+      # see the real client address rather than the proxy's. Defaults to false:
+      # with it on and no proxy in front, any client can spoof its address in
+      # X-Forwarded-For and walk around the login rate limit. Set it to true
+      # only while a proxy on this host is the only way in.
+      OPENBACKUP_TRUST_PROXY: ${OPENBACKUP_TRUST_PROXY:-false}
 
       # How long snapshots are kept, and how much space an account may use.
       # Both are also editable per account from the dashboard.
@@ -74,6 +77,9 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    # The server allows in-flight uploads 30s to finish on SIGTERM; Docker's
+    # default 10s grace would SIGKILL it mid-shutdown.
+    stop_grace_period: 35s
 
 volumes:
   openbackup-data:

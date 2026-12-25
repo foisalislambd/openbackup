@@ -1,11 +1,15 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/foisalislambd/openbackup/internal/api"
 	"github.com/foisalislambd/openbackup/internal/idgen"
@@ -27,6 +31,11 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	// one unauthenticated call is what tells it whether to show the first-run
 	// form, the sign-in form, or the dashboard itself.
 	_, sessionErr := s.currentUser(r)
+	if sessionErr != nil && !errors.Is(sessionErr, store.ErrNotFound) {
+		// A database failure must not masquerade as "signed out" silently;
+		// the dashboard will show the login form, but the log should say why.
+		s.log.Warn("bootstrap session lookup", "error", sessionErr)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"needs_setup":   count == 0,
 		"authenticated": sessionErr == nil,
@@ -45,14 +54,56 @@ type credentials struct {
 // decoyPasswordHash is verified against when the email is unknown, so the
 // endpoint spends the same Argon2id time either way and response timing cannot
 // be used to enumerate which addresses have an account.
-var decoyPasswordHash, _ = auth.HashPassword("openbackup timing decoy")
+var decoyPasswordHash = func() string {
+	hash, err := auth.HashPassword("openbackup timing decoy")
+	if err != nil {
+		// Without a decoy, unknown-email logins would return instantly and
+		// leak which addresses exist. Failing to start beats that.
+		panic("httpapi: cannot build timing decoy hash: " + err.Error())
+	}
+	return hash
+}()
+
+// hashPassword and verifyPassword run Argon2id under the auth semaphore so a
+// flood of login/setup attempts cannot allocate 64 MiB per request without
+// bound. Waiting respects request cancellation.
+func (s *Server) hashPassword(ctx context.Context, password string) (string, error) {
+	if s.authSem != nil {
+		select {
+		case s.authSem <- struct{}{}:
+			defer func() { <-s.authSem }()
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	return auth.HashPassword(password)
+}
+
+func (s *Server) verifyPassword(ctx context.Context, password, hash string) error {
+	if s.authSem != nil {
+		select {
+		case s.authSem <- struct{}{}:
+			defer func() { <-s.authSem }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return auth.VerifyPassword(password, hash)
+}
 
 // handleSetup creates the first administrator. It only works while no account
 // exists, so an exposed server cannot be taken over later.
 func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
+	// OPENBACKUP_ALLOW_SIGNUP=false means the first account is created from
+	// the CLI or the environment only. This check was missing: bootstrap
+	// reported allow_signup=false to the dashboard, but the endpoint itself
+	// still created an admin for whoever reached a fresh server first.
+	if !s.cfg.AllowSignup {
+		writeError(w, http.StatusForbidden, "", "web setup is disabled on this server; create the first account with 'openbackup-server user add'")
+		return
+	}
 	var req credentials
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "", "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	if !s.loginLimiter.Allow("setup:" + s.clientIP(r)) {
@@ -60,19 +111,22 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, api.CodeRateLimited, "too many setup attempts, try again later")
 		return
 	}
-	if !strings.Contains(req.Email, "@") {
+	if err := auth.ValidateEmail(req.Email); err != nil {
 		writeError(w, http.StatusBadRequest, "", "a valid email address is required")
 		return
 	}
-	hash, err := auth.HashPassword(req.Password)
+	hash, err := s.hashPassword(r.Context(), req.Password)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "", err.Error())
 		return
 	}
 	// The conditional insert makes "no users yet" part of the write itself: two
 	// concurrent setup requests cannot both win, so a fresh internet-facing
 	// server cannot be raced into having a second, attacker-chosen admin.
-	user, err := s.db.CreateFirstUser(r.Context(), req.Email, hash)
+	user, err := s.db.CreateFirstUser(r.Context(), auth.NormalizeEmail(req.Email), hash)
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			writeError(w, http.StatusConflict, "", "this server is already set up")
@@ -82,6 +136,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("first account created", "user", user.ID, "email", user.Email)
+	s.dropPresentedSession(r)
 	if err := s.startSession(w, r, user); err != nil {
 		writeStoreError(w, err)
 		return
@@ -91,8 +146,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req credentials
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "", "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	key := "login:" + s.clientIP(r)
@@ -101,25 +155,59 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, api.CodeRateLimited, "too many sign-in attempts, try again later")
 		return
 	}
-	user, err := s.db.UserByEmail(r.Context(), req.Email)
-	if err != nil {
-		// Identical response for unknown email and wrong password, and the same
-		// Argon2id work either way, so the endpoint can neither enumerate
-		// accounts by body nor by timing.
-		_ = auth.VerifyPassword(req.Password, decoyPasswordHash)
+	// An over-long password cannot be the stored one (creation caps it), and
+	// an over-long email cannot be an account. Rejecting both the same way
+	// keeps the response uniform without hashing megabytes.
+	if len(req.Password) > auth.MaxPasswordLength || len(req.Email) > 254 {
 		writeError(w, http.StatusUnauthorized, "", "email or password is incorrect")
 		return
 	}
-	if err := auth.VerifyPassword(req.Password, user.PasswordHash); err != nil {
+	user, err := s.db.UserByEmail(r.Context(), auth.NormalizeEmail(req.Email))
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			// A database failure is not a wrong password; answering 401
+			// would send the owner password-hunting during an outage.
+			s.log.Error("login lookup", "error", err)
+			writeStoreError(w, err)
+			return
+		}
+		// Identical response for unknown email and wrong password, and the same
+		// Argon2id work either way, so the endpoint can neither enumerate
+		// accounts by body nor by timing.
+		_ = s.verifyPassword(r.Context(), req.Password, decoyPasswordHash)
+		writeError(w, http.StatusUnauthorized, "", "email or password is incorrect")
+		return
+	}
+	if err := s.verifyPassword(r.Context(), req.Password, user.PasswordHash); err != nil {
+		if errors.Is(err, auth.ErrInvalidHash) {
+			s.log.Error("stored password hash is unreadable", "user", user.ID)
+		}
+		if errors.Is(err, context.Canceled) {
+			return
+		}
 		writeError(w, http.StatusUnauthorized, "", "email or password is incorrect")
 		return
 	}
 	s.loginLimiter.Reset(key)
+	// Rotate: any session cookie the browser presented is destroyed, so a
+	// fixated or previously copied session cannot survive a fresh login.
+	s.dropPresentedSession(r)
 	if err := s.startSession(w, r, user); err != nil {
 		writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"user": publicUser(user)})
+}
+
+// dropPresentedSession deletes the session named by the request cookie, if
+// any. Used at login/setup so authentication always mints a fresh session
+// and kills whatever was there before (session fixation defence).
+func (s *Server) dropPresentedSession(r *http.Request) {
+	if cookie, err := r.Cookie(sessionCookieName); err == nil && cookie.Value != "" {
+		if err := s.db.DeleteSession(r.Context(), auth.HashToken(cookie.Value)); err != nil {
+			s.log.Warn("delete presented session", "error", err)
+		}
+	}
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -196,8 +284,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, us
 		Current string `json:"current"`
 		New     string `json:"new"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "", "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	if !s.loginLimiter.Allow("password:" + user.ID) {
@@ -205,31 +292,39 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, us
 		writeError(w, http.StatusTooManyRequests, api.CodeRateLimited, "too many password attempts, try again later")
 		return
 	}
-	if err := auth.VerifyPassword(req.Current, user.PasswordHash); err != nil {
+	if err := s.verifyPassword(r.Context(), req.Current, user.PasswordHash); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
 		writeError(w, http.StatusUnauthorized, "", "current password is incorrect")
 		return
 	}
-	s.loginLimiter.Reset("password:" + user.ID)
-	hash, err := auth.HashPassword(req.New)
+	hash, err := s.hashPassword(r.Context(), req.New)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "", err.Error())
 		return
 	}
+	s.loginLimiter.Reset("password:" + user.ID)
 	if err := s.db.UpdateUserPassword(r.Context(), user.ID, hash); err != nil {
 		writeStoreError(w, err)
 		return
 	}
 	// Rotating a password must also kill any sessions an attacker may have
 	// copied; otherwise the old cookies stay valid for the full session TTL.
-	// The caller's own session is kept so they are not logged out mid-action.
-	keepHash := ""
-	if cookie, err := r.Cookie(sessionCookieName); err == nil && cookie.Value != "" {
-		keepHash = auth.HashToken(cookie.Value)
-	}
-	if n, err := s.db.DeleteUserSessions(r.Context(), user.ID, keepHash); err != nil {
+	// The caller's session is rotated too, not kept: if it was the copied
+	// one, keeping it would defeat the whole exercise. A fresh cookie is
+	// set below so the caller stays signed in.
+	if n, err := s.db.DeleteUserSessions(r.Context(), user.ID, ""); err != nil {
 		s.log.Warn("revoke sessions after password change", "user", user.ID, "error", err)
 	} else if n > 0 {
 		s.log.Info("revoked sessions after password change", "user", user.ID, "sessions", n)
+	}
+	if err := s.startSession(w, r, user); err != nil {
+		writeStoreError(w, err)
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -247,15 +342,19 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request, user
 	var req struct {
 		Name string `json:"name"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "", "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
-	if strings.TrimSpace(req.Name) == "" {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
 		writeError(w, http.StatusBadRequest, "", "name is required")
 		return
 	}
-	if err := s.db.RenameDevice(r.Context(), user.ID, r.PathValue("id"), strings.TrimSpace(req.Name)); err != nil {
+	if utf8.RuneCountInString(name) > 128 || strings.ContainsAny(name, "\x00\r\n") {
+		writeError(w, http.StatusBadRequest, "", "name must be at most 128 characters")
+		return
+	}
+	if err := s.db.RenameDevice(r.Context(), user.ID, r.PathValue("id"), name); err != nil {
 		writeStoreError(w, err)
 		return
 	}
@@ -279,8 +378,12 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request, user
 		writeStoreError(w, err)
 		return
 	}
-	// Tell the agent to forget its credentials next time it calls in.
-	s.queueCommand(deviceID, api.Command{ID: idgen.New(), Kind: api.CommandForget})
+	// The device's token stops working immediately, so it can never collect
+	// a queued "forget" command — agent auth would reject it first. Drop any
+	// pending commands instead of leaking a queue entry per removed device;
+	// the agent learns its credentials are dead from the 401 on its next
+	// call, which is the signal it already handles.
+	s.clearCommands(deviceID)
 	s.invalidateUsage(user.ID)
 	s.log.Info("device removed", "device", deviceID, "user", user.ID, "purge", purge)
 	w.WriteHeader(http.StatusNoContent)
@@ -289,7 +392,17 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request, user
 func (s *Server) handleQueueCommand(w http.ResponseWriter, r *http.Request, user *store.User) {
 	deviceID := r.PathValue("id")
 	device, err := s.db.DeviceByID(r.Context(), deviceID)
-	if err != nil || device.UserID != user.ID {
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, api.CodeNotFound, "device not found")
+			return
+		}
+		writeStoreError(w, err)
+		return
+	}
+	if device.UserID != user.ID {
+		// Same answer as a missing device: another account's device ids are
+		// not confirmable through this endpoint.
 		writeError(w, http.StatusNotFound, api.CodeNotFound, "device not found")
 		return
 	}
@@ -297,8 +410,7 @@ func (s *Server) handleQueueCommand(w http.ResponseWriter, r *http.Request, user
 		Kind api.CommandKind   `json:"kind"`
 		Args map[string]string `json:"args,omitempty"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "", "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	switch req.Kind {
@@ -306,6 +418,18 @@ func (s *Server) handleQueueCommand(w http.ResponseWriter, r *http.Request, user
 	default:
 		writeError(w, http.StatusBadRequest, "", "unsupported command")
 		return
+	}
+	// Queued commands sit in memory until the device heartbeats; unbounded
+	// args would let one account pin megabytes per offline device.
+	if len(req.Args) > 16 {
+		writeError(w, http.StatusBadRequest, "", "too many command arguments")
+		return
+	}
+	for k, v := range req.Args {
+		if len(k) > 64 || len(v) > 512 {
+			writeError(w, http.StatusBadRequest, "", "command argument too large")
+			return
+		}
 	}
 	cmd := api.Command{ID: idgen.New(), Kind: req.Kind, Args: req.Args}
 	s.queueCommand(deviceID, cmd)
@@ -368,6 +492,10 @@ func (s *Server) handleDeleteSnapshot(w http.ResponseWriter, r *http.Request, us
 // picker walks.
 func (s *Server) handleBrowse(w http.ResponseWriter, r *http.Request, user *store.User) {
 	snapshotID := r.PathValue("id")
+	if len(r.URL.Query().Get("prefix")) > 4096 || len(r.URL.Query().Get("cursor")) > 4096 {
+		writeError(w, http.StatusBadRequest, "", "prefix or cursor too long")
+		return
+	}
 	snap, err := s.db.SnapshotByID(r.Context(), user.ID, snapshotID)
 	if err != nil {
 		writeStoreError(w, err)
@@ -390,6 +518,10 @@ func (s *Server) handleFileVersions(w http.ResponseWriter, r *http.Request, user
 	path := strings.TrimSpace(r.URL.Query().Get("path"))
 	if path == "" {
 		writeError(w, http.StatusBadRequest, "", "path is required")
+		return
+	}
+	if len(path) > 4096 {
+		writeError(w, http.StatusBadRequest, "", "path too long")
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
@@ -442,8 +574,38 @@ func (s *Server) handleCreateJoinToken(w http.ResponseWriter, r *http.Request, u
 	var req struct {
 		Label string `json:"label"`
 	}
-	// A body is optional here.
-	_ = decodeJSON(r, &req)
+	// A body is optional here, but a body that is present must be valid:
+	// silently ignoring a malformed one would mint a code the caller did
+	// not quite ask for.
+	if r.ContentLength != 0 {
+		if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeDecodeError(w, err)
+			return
+		}
+	}
+	if utf8.RuneCountInString(req.Label) > 128 {
+		writeError(w, http.StatusBadRequest, "", "label must be at most 128 characters")
+		return
+	}
+	// Cap outstanding codes. Each is a live enrolment credential; an
+	// account (or a stolen session) minting thousands widens the guessing
+	// surface and bloats the table for no legitimate reason.
+	if existing, err := s.db.ListJoinTokens(r.Context(), user.ID); err == nil {
+		active := 0
+		for _, t := range existing {
+			if t.UsedAt == nil && time.Now().Before(t.ExpiresAt) {
+				active++
+			}
+		}
+		if active >= 20 {
+			writeError(w, http.StatusTooManyRequests, api.CodeRateLimited,
+				"too many unused connection codes; use or let some expire first")
+			return
+		}
+	} else {
+		writeStoreError(w, err)
+		return
+	}
 
 	code, err := idgen.JoinCode()
 	if err != nil {
@@ -460,12 +622,17 @@ func (s *Server) handleCreateJoinToken(w http.ResponseWriter, r *http.Request, u
 	if serverURL == "" {
 		// Derive the scheme from the actual connection instead of assuming TLS:
 		// a plain-HTTP install must not print enrolment commands pointing at an
-		// https:// URL that does not exist.
+		// https:// URL that does not exist. The Host header is validated
+		// before it is interpolated into a copy-paste shell command.
 		scheme := "http"
 		if r.TLS != nil {
 			scheme = "https"
 		}
-		serverURL = scheme + "://" + r.Host
+		host := r.Host
+		if !validHostHeader(host) {
+			host = "localhost"
+		}
+		serverURL = scheme + "://" + host
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"code":       code,
@@ -476,6 +643,38 @@ func (s *Server) handleCreateJoinToken(w http.ResponseWriter, r *http.Request, u
 			"unix":    "openbackup connect --server " + serverURL + " --code " + code,
 		},
 	})
+}
+
+// validHostHeader reports whether a Host header value is a plain host or
+// host:port with no characters that could break out of a shell command or a
+// URL. It guards the enrolment command string, which users paste verbatim.
+func validHostHeader(host string) bool {
+	if host == "" || len(host) > 255 {
+		return false
+	}
+	if h, port, err := net.SplitHostPort(host); err == nil {
+		if port == "" {
+			return false
+		}
+		for _, c := range port {
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+		host = h
+	}
+	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+		return true
+	}
+	for _, c := range host {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '-' || c == '.' || c == '_':
+		default:
+			return false
+		}
+	}
+	return !strings.HasPrefix(host, ".") && !strings.HasSuffix(host, ".")
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request, user *store.User) {
@@ -495,8 +694,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, us
 		KeepMonthly          *int   `json:"keep_monthly"`
 		AlertAfterHours      *int   `json:"alert_after_hours"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "", "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	policy := user.Policy
@@ -538,19 +736,25 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, us
 		writeError(w, http.StatusBadRequest, "", "alert window must be between 0 (off) and 8760 hours")
 		return
 	}
-	if policy.QuotaBytes < 0 {
-		writeError(w, http.StatusBadRequest, "", "quota must not be negative")
+	if policy.QuotaBytes < 0 || policy.QuotaBytes > 1<<62 {
+		writeError(w, http.StatusBadRequest, "", "quota must be between 0 (unlimited) and 4 EiB")
 		return
 	}
-	if policy.MaxUploadBytesPerSec < 0 {
-		writeError(w, http.StatusBadRequest, "", "upload limit must not be negative")
+	if policy.MaxUploadBytesPerSec < 0 || policy.MaxUploadBytesPerSec > 1<<40 {
+		writeError(w, http.StatusBadRequest, "", "upload limit must be between 0 (unlimited) and 1 TiB/s")
 		return
 	}
 	// Turning the requirement on later would silently orphan whatever is already
 	// stored in plaintext, so say so instead of pretending it applies backwards.
 	if req.RequireEncryption != nil && *req.RequireEncryption && !user.Policy.RequireEncryption {
 		stored, err := s.db.HasSnapshots(r.Context(), user.ID)
-		if err == nil && stored {
+		if err != nil {
+			// Fail closed: a database error must not wave through a change
+			// whose whole point is the check that just failed.
+			writeStoreError(w, err)
+			return
+		}
+		if stored {
 			writeError(w, http.StatusConflict, "",
 				"backups already exist on this account; encryption can only be required before the first backup")
 			return

@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -59,10 +60,15 @@ type Result struct {
 	// which is the number that shows users the rules are earning their place.
 	SkippedBytes int64
 	// Samples holds a bounded sample of skips for the activity log.
-	Samples  []Skip
-	Errors   []string
-	Projects []*ignore.Project
-	Duration time.Duration
+	Samples []Skip
+	Errors  []string
+	// Inaccessible lists absolute paths that could not be read (a directory
+	// without permission, a vanished entry). The engine must preserve any
+	// previously backed-up files under these paths: "could not look" is not
+	// "deleted", and treating it as deletion is silent data loss.
+	Inaccessible []string
+	Projects     []*ignore.Project
+	Duration     time.Duration
 }
 
 // maxSamples bounds how many skip explanations are collected per scan.
@@ -143,6 +149,7 @@ func (s *Scanner) walkDir(ctx context.Context, root config.Root, absRoot, dir, r
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		result.addError(fmt.Sprintf("%s: %v", dir, err))
+		result.addInaccessible(dir)
 		return nil
 	}
 	names := make([]string, len(entries))
@@ -184,6 +191,7 @@ func (s *Scanner) walkDir(ctx context.Context, root config.Root, absRoot, dir, r
 			info, err := entry.Info()
 			if err != nil {
 				result.addError(fmt.Sprintf("%s: %v", abs, err))
+				result.addInaccessible(abs)
 				continue
 			}
 			result.Dirs++
@@ -191,7 +199,7 @@ func (s *Scanner) walkDir(ctx context.Context, root config.Root, absRoot, dir, r
 				AbsPath:  abs,
 				SnapPath: snapPath,
 				Type:     api.EntryDir,
-				ModTime:  info.ModTime().UTC().Truncate(time.Second),
+				ModTime:  info.ModTime().UTC(),
 				Mode:     uint32(info.Mode().Perm()),
 			}); err != nil {
 				return err
@@ -205,6 +213,7 @@ func (s *Scanner) walkDir(ctx context.Context, root config.Root, absRoot, dir, r
 		info, err := entry.Info()
 		if err != nil {
 			result.addError(fmt.Sprintf("%s: %v", abs, err))
+			result.addInaccessible(abs)
 			continue
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
@@ -213,13 +222,14 @@ func (s *Scanner) walkDir(ctx context.Context, root config.Root, absRoot, dir, r
 			target, err := os.Readlink(abs)
 			if err != nil {
 				result.addError(fmt.Sprintf("%s: %v", abs, err))
+				result.addInaccessible(abs)
 				continue
 			}
 			if err := s.emit(Item{
 				AbsPath:    abs,
 				SnapPath:   snapPath,
 				Type:       api.EntrySymlink,
-				ModTime:    info.ModTime().UTC().Truncate(time.Second),
+				ModTime:    info.ModTime().UTC(),
 				LinkTarget: target,
 			}); err != nil {
 				return err
@@ -242,7 +252,7 @@ func (s *Scanner) walkDir(ctx context.Context, root config.Root, absRoot, dir, r
 			SnapPath: snapPath,
 			Type:     api.EntryFile,
 			Size:     info.Size(),
-			ModTime:  info.ModTime().UTC().Truncate(time.Second),
+			ModTime:  info.ModTime().UTC(),
 			Mode:     uint32(info.Mode().Perm()),
 			Inode:    fileID(info),
 		}); err != nil {
@@ -260,7 +270,16 @@ func readIgnoreFile(p string) ([]byte, error) {
 	if !info.Mode().IsRegular() || info.Size() > ignoreMaxFile {
 		return nil, errors.New("ignore file is not a small regular file")
 	}
-	return os.ReadFile(p)
+	// Bounded read: the file may grow between Lstat and ReadFile.
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		return nil, errors.New("ignore file is not a small regular file")
+	}
+	return io.ReadAll(io.LimitReader(f, ignoreMaxFile))
 }
 
 const ignoreMaxFile = 256 << 10
@@ -303,6 +322,16 @@ func (r *Result) recordSkip(skip Skip) {
 	r.SkippedBytes += skip.Bytes
 	if len(r.Samples) < maxSamples {
 		r.Samples = append(r.Samples, skip)
+	}
+}
+
+// maxInaccessible bounds the preserved-path list; past it the engine treats
+// the whole scan as untrustworthy for deletions (see Result.Errors).
+const maxInaccessible = 10000
+
+func (r *Result) addInaccessible(abs string) {
+	if len(r.Inaccessible) < maxInaccessible {
+		r.Inaccessible = append(r.Inaccessible, abs)
 	}
 }
 

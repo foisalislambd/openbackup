@@ -113,6 +113,8 @@ func run(cmd string, args []string) error {
 		for _, a := range args {
 			if a == "--changed" {
 				changed = true
+			} else {
+				return fmt.Errorf("unknown pr-check argument %q", a)
 			}
 		}
 		rel, err := readFile()
@@ -142,6 +144,9 @@ func readFile() (version.ReleaseFile, error) {
 func readCandidates(r io.Reader) []string {
 	var out []string
 	sc := bufio.NewScanner(r)
+	// Tag lists are short lines, but the default 64 KiB scanner cap would
+	// silently drop every candidate after one overlong line; allow 1 MiB.
+	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
 	for sc.Scan() {
 		out = append(out, sc.Text())
 	}

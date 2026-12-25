@@ -55,6 +55,12 @@ func (c *Config) normalize() error {
 	if c.Min > c.Avg || c.Avg > c.Max {
 		return fmt.Errorf("chunk: need min <= avg <= max, got %d/%d/%d", c.Min, c.Avg, c.Max)
 	}
+	if c.Max > 64<<20 {
+		// The codec refuses plaintext over 64 MiB, and the sliding window is
+		// 2*Max: an unbounded Max from a server policy would turn into an
+		// unbounded allocation (and int overflow in Max*2) on the agent.
+		return fmt.Errorf("chunk: max size %d exceeds the 64 MiB chunk limit", c.Max)
+	}
 	if bits.Len(uint(c.Avg))+normalization > 63 {
 		return errors.New("chunk: average size too large")
 	}
@@ -152,6 +158,9 @@ func NewChunkerSize(r io.Reader, cfg Config, hint int64) (*Chunker, error) {
 }
 
 func newChunker(r io.Reader, cfg Config) (*Chunker, error) {
+	if r == nil {
+		return nil, errors.New("chunk: nil reader")
+	}
 	if err := cfg.normalize(); err != nil {
 		return nil, err
 	}
@@ -225,6 +234,9 @@ func (c *Chunker) Next() (Chunk, error) {
 // fill tops up the buffer so it holds at least Max bytes when possible,
 // compacting consumed data to the front first.
 func (c *Chunker) fill() error {
+	if c.r == nil {
+		return errors.New("chunk: chunker has no reader (Reset with a nil reader?)")
+	}
 	if c.end-c.start >= c.cfg.Max || c.eof {
 		return nil
 	}
@@ -233,6 +245,7 @@ func (c *Chunker) fill() error {
 		c.end -= c.start
 		c.start = 0
 	}
+	emptyReads := 0
 	for c.end < c.cfg.Max && !c.eof {
 		if c.end >= len(c.buf) {
 			// The size hint was short (the file grew after it was stated).
@@ -242,6 +255,9 @@ func (c *Chunker) fill() error {
 			}
 		}
 		n, err := c.r.Read(c.buf[c.end:])
+		if n < 0 || n > len(c.buf)-c.end {
+			return fmt.Errorf("chunk: reader returned invalid count %d", n)
+		}
 		c.end += n
 		if errors.Is(err, io.EOF) {
 			c.eof = true
@@ -251,8 +267,17 @@ func (c *Chunker) fill() error {
 			return err
 		}
 		if n == 0 {
-			break
+			// A (0, nil) read is legal, if discouraged. Treating it as EOF
+			// would silently truncate the backup (or emit a short mid-stream
+			// chunk below Min), so retry — but bound the retries so a broken
+			// reader cannot spin forever.
+			emptyReads++
+			if emptyReads > 100 {
+				return io.ErrNoProgress
+			}
+			continue
 		}
+		emptyReads = 0
 	}
 	return nil
 }
@@ -321,9 +346,16 @@ func Split(b []byte, cfg Config, fn func(Chunk) error) error {
 	if err := cfg.normalize(); err != nil {
 		return err
 	}
-	c, err := NewChunker(nil, cfg)
-	if err != nil {
-		return err
+	if fn == nil {
+		return errors.New("chunk: nil callback")
+	}
+	// Build the cut-point state directly: NewChunker would allocate the full
+	// 8 MiB sliding window just to chunk an in-memory slice.
+	avgBits := bits.Len(uint(cfg.Avg)) - 1
+	c := &Chunker{
+		cfg:            cfg,
+		thresholdSmall: 1 << uint(64-(avgBits+normalization)),
+		thresholdLarge: 1 << uint(64-(avgBits-normalization)),
 	}
 	var offset int64
 	for len(b) > 0 {

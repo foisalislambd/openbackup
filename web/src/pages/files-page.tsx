@@ -97,6 +97,7 @@ export default function FilesPage() {
         <div className="flex flex-wrap items-center gap-2">
           <Button
             variant={view === 'files' ? 'primary' : 'ghost'}
+            aria-pressed={view === 'files'}
             onClick={() =>
               setQuery({
                 view: undefined,
@@ -111,6 +112,7 @@ export default function FilesPage() {
           </Button>
           <Button
             variant={view === 'history' ? 'primary' : 'ghost'}
+            aria-pressed={view === 'history'}
             onClick={() =>
               setQuery({
                 view: 'history',
@@ -128,6 +130,7 @@ export default function FilesPage() {
       {view === 'history' ? (
         <HistoryList
           snapshots={historySnaps}
+          truncated={data.snapshots.length >= 500}
           showDevice={!deviceId}
           filterDevice={activeDevice}
           busy={busy}
@@ -150,7 +153,10 @@ export default function FilesPage() {
             ) {
               return
             }
-            void run(id, () => api.deleteSnapshot(id), reload)
+            void run(id, () => api.deleteSnapshot(id), () => {
+              toast.push('Backup deleted')
+              reload()
+            })
           }}
           onPin={(snapshot) => {
             const next = !snapshot.pinned
@@ -295,6 +301,7 @@ function DeviceFolders({
 
 function HistoryList({
   snapshots,
+  truncated,
   showDevice,
   filterDevice,
   busy,
@@ -304,6 +311,7 @@ function HistoryList({
   onPin,
 }: {
   snapshots: Snapshot[]
+  truncated?: boolean
   showDevice: boolean
   filterDevice?: Device
   busy?: string | null
@@ -320,6 +328,13 @@ function HistoryList({
     )
   }
 
+  const latestCompleteByDevice = new Map<string, string>()
+  for (const snapshot of snapshots) {
+    if (snapshot.status === 'complete' && !latestCompleteByDevice.has(snapshot.device_id)) {
+      latestCompleteByDevice.set(snapshot.device_id, snapshot.id)
+    }
+  }
+
   return (
     <div className="admin-card overflow-hidden">
       <div className="border-b border-gray-200 px-5 py-4 dark:border-gray-800">
@@ -329,6 +344,7 @@ function HistoryList({
             ? `History for ${filterDevice.name}. “This backup” is new data uploaded that run.`
             : '“This backup” is new data uploaded that run — not the whole library again.'}
         </p>
+        {truncated && <p className="mt-1 text-xs text-gray-500">Showing the latest 500 backups.</p>}
         {filterDevice && (
           <button
             type="button"
@@ -341,20 +357,19 @@ function HistoryList({
       </div>
       <div className="file-row border-b border-gray-200 text-[0.7rem] font-semibold uppercase tracking-[0.06em] text-gray-500 dark:border-gray-800">
         <span>Name</span>
-        <span className="file-row-meta">Files</span>
+        <span className="file-row-meta file-row-meta-hide">Files</span>
         <span className="file-row-meta">This backup</span>
         <span className="text-right">Actions</span>
       </div>
       <ul>
-        {snapshots.map((snapshot, index) => {
+        {snapshots.map((snapshot) => {
           const complete = snapshot.status === 'complete'
-          const firstComplete = snapshots.findIndex((s) => s.status === 'complete')
           const title =
             snapshot.status === 'running'
               ? 'Backup in progress'
               : snapshot.status === 'failed'
                 ? 'Failed backup'
-                : index === firstComplete
+                : latestCompleteByDevice.get(snapshot.device_id) === snapshot.id
                   ? 'Latest backup'
                   : 'Earlier backup'
           const uploaded = snapshot.uploaded_bytes ?? 0
@@ -386,7 +401,7 @@ function HistoryList({
                     </span>
                   </span>
                 </button>
-                <span className="file-row-meta tabular text-sm text-gray-500">
+                <span className="file-row-meta file-row-meta-hide tabular text-sm text-gray-500">
                   {complete ? count(snapshot.file_count) : '—'}
                 </span>
                 <span className="file-row-meta min-w-0 text-sm text-gray-500">
@@ -405,11 +420,13 @@ function HistoryList({
                 </span>
                 <div className="flex items-center justify-end gap-2">
                   {complete && (
-                    <Button onClick={() => onPin(snapshot)}>{snapshot.pinned ? 'Unpin' : 'Keep'}</Button>
+                    <Button disabled={!!busy} onClick={() => onPin(snapshot)}>
+                      {busy === `pin-${snapshot.id}` ? 'Saving…' : snapshot.pinned ? 'Unpin' : 'Keep'}
+                    </Button>
                   )}
                   {complete && <Button onClick={() => onOpen(snapshot)}>Browse</Button>}
-                  <Button variant="danger" disabled={busy === snapshot.id} onClick={() => onDelete(snapshot.id)}>
-                    Delete
+                  <Button variant="danger" disabled={!!busy} onClick={() => onDelete(snapshot.id)}>
+                    {busy === snapshot.id ? 'Deleting…' : 'Delete'}
                   </Button>
                 </div>
               </div>

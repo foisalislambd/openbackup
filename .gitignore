@@ -35,6 +35,8 @@
 # Wails hashes package.json here to decide whether to reinstall.
 /desktop/frontend/package.json.md5
 /desktop/build/bin/
+/desktop/dist/
+/SHA256SUMS.tmp
 
 # Editors and OS junk
 .DS_Store

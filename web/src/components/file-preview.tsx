@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Lock, X } from 'lucide-react'
 import { fetchSnapshotFile } from '@/lib/api'
 import { baseName, bytes } from '@/lib/format'
@@ -31,14 +31,30 @@ export function FilePreview({
   const [text, setText] = useState<string>()
   const [error, setError] = useState<string>()
   const [loading, setLoading] = useState(previewable)
+  const [truncated, setTruncated] = useState(false)
+  const closeRef = useRef<HTMLButtonElement>(null)
 
+  const onCloseRef = useRef(onClose)
+  useEffect(() => {
+    onCloseRef.current = onClose
+  }, [onClose])
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
+      if (event.key === 'Escape') onCloseRef.current()
     }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
+    // Move focus into the dialog, lock background scroll, and give focus
+    // back to the tile that opened it on close.
+    const previouslyFocused = document.activeElement as HTMLElement | null
+    closeRef.current?.focus()
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      document.body.style.overflow = previousOverflow
+      previouslyFocused?.focus?.()
+    }
+  }, [])
 
   useEffect(() => {
     if (!previewable) return
@@ -48,7 +64,17 @@ export function FilePreview({
       .then(async (blob) => {
         if (cancelled) return
         if (kind === 'text' || kind === 'code') {
-          setText(await blob.text())
+          // A 25 MB log rendered whole freezes the tab; show the head and
+          // say so. NUL bytes mean it is not really text despite the name.
+          const limit = 512 * 1024
+          const slice = blob.size > limit ? blob.slice(0, limit) : blob
+          const content = await slice.text()
+          if (content.includes('\0')) {
+            setError('This file looks binary, so it cannot be previewed as text. Download it instead.')
+            return
+          }
+          setTruncated(blob.size > limit)
+          setText(content)
           return
         }
         revoked = URL.createObjectURL(blob)
@@ -89,8 +115,9 @@ export function FilePreview({
             </p>
           </div>
           <button
+            ref={closeRef}
             type="button"
-            className="grid size-9 place-items-center rounded-lg text-gray-500 hover:bg-gray-100 dark:hover:bg-white/5"
+            className="grid size-9 place-items-center rounded-lg text-gray-500 hover:bg-gray-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/40 dark:hover:bg-white/5"
             aria-label="Close preview"
             onClick={onClose}
           >
@@ -106,17 +133,43 @@ export function FilePreview({
           ) : error ? (
             <ErrorNote>{error}</ErrorNote>
           ) : blobUrl && kind === 'image' ? (
-            <img src={blobUrl} alt={baseName(path)} className="mx-auto max-h-[60vh] max-w-full rounded-lg object-contain" />
+            <img
+              src={blobUrl}
+              alt={baseName(path)}
+              className="mx-auto max-h-[60vh] max-w-full rounded-lg object-contain"
+              onError={() =>
+                setError('This image format cannot be shown in this browser. Download it instead.')
+              }
+            />
           ) : blobUrl && kind === 'pdf' ? (
             <iframe title={baseName(path)} src={blobUrl} className="h-[60vh] w-full rounded-lg bg-white" />
           ) : blobUrl && kind === 'video' ? (
-            <video src={blobUrl} controls className="mx-auto max-h-[60vh] w-full rounded-lg" />
+            <video
+              src={blobUrl}
+              controls
+              preload="metadata"
+              className="mx-auto max-h-[60vh] w-full rounded-lg"
+              onError={() => setError('This video cannot be played in this browser. Download it instead.')}
+            />
           ) : blobUrl && kind === 'audio' ? (
-            <audio src={blobUrl} controls className="w-full" />
+            <audio
+              src={blobUrl}
+              controls
+              preload="metadata"
+              className="w-full"
+              onError={() => setError('This audio cannot be played in this browser. Download it instead.')}
+            />
           ) : text != null ? (
-            <pre className="max-h-[60vh] overflow-auto rounded-xl bg-white p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap dark:bg-gray-900">
-              {text}
-            </pre>
+            <>
+              {truncated && (
+                <p className="mb-2 text-xs text-gray-500">
+                  Showing the first 512 KB. Download the file for the rest.
+                </p>
+              )}
+              <pre className="max-h-[60vh] overflow-auto rounded-xl bg-white p-4 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap dark:bg-gray-900">
+                {text}
+              </pre>
+            </>
           ) : (
             <p className="py-12 text-center text-sm text-gray-500">
               This file type cannot be previewed in the browser. Download it to open on your computer.

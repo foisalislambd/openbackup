@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,8 +31,9 @@ type Index struct {
 type FileState struct {
 	Path string
 	Size int64
-	// ModTime is truncated to the second, because that is the precision every
-	// filesystem and protocol agrees on.
+	// ModTime keeps sub-second precision where the filesystem reports it.
+	// Second precision alone misses an edit made within the same second as
+	// the previous backup when the size also happens to match.
 	ModTime time.Time
 	Digest  string
 	Chunks  []string
@@ -48,9 +50,18 @@ func Open(ctx context.Context, path string) (*Index, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	// The index is a cache: losing the last transaction after a crash only means
-	// re-hashing a few files, so durability can be relaxed for speed.
-	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(OFF)&_pragma=busy_timeout(5000)"
+	// synchronous(NORMAL) with WAL: the file list is a cache, but the meta
+	// table holds the delta-chain parent, and losing or corrupting that on a
+	// power cut can orphan a chain. OFF also risks database corruption.
+	// The path goes through url.URL so a state directory containing '?' or
+	// '#' cannot smuggle extra pragmas into the DSN.
+	dsnURL := url.URL{Scheme: "file", Path: path}
+	q := dsnURL.Query()
+	q.Set("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	dsnURL.RawQuery = q.Encode()
+	dsn := dsnURL.String()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -64,6 +75,12 @@ func Open(ctx context.Context, path string) (*Index, error) {
 	if err := idx.migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	// The index lists every backed-up path; keep it owner-only even when the
+	// state directory already existed with wider permissions.
+	_ = os.Chmod(filepath.Dir(path), 0o700)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		_ = os.Chmod(path+suffix, 0o600)
 	}
 	return idx, nil
 }
@@ -102,6 +119,16 @@ CREATE TABLE IF NOT EXISTS meta (
 			return err
 		}
 	}
+	var hasNs int
+	if err := i.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM pragma_table_info('files') WHERE name = 'mtime_ns'`).Scan(&hasNs); err != nil {
+		return err
+	}
+	if hasNs == 0 {
+		if _, err := i.db.ExecContext(ctx, `ALTER TABLE files ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -110,18 +137,31 @@ func (i *Index) Lookup(ctx context.Context, path string) (*FileState, bool) {
 	var (
 		state     FileState
 		mtime     int64
+		mtimeNs   int64
 		chunkJSON string
 	)
 	state.Path = path
+	var inodeBits int64
 	err := i.db.QueryRowContext(ctx,
-		`SELECT size, mtime, digest, chunks, mode, inode FROM files WHERE path = ?`, path).
-		Scan(&state.Size, &mtime, &state.Digest, &chunkJSON, &state.Mode, &state.Inode)
+		`SELECT size, mtime, mtime_ns, digest, chunks, mode, inode FROM files WHERE path = ?`, path).
+		Scan(&state.Size, &mtime, &mtimeNs, &state.Digest, &chunkJSON, &state.Mode, &inodeBits)
 	if err != nil {
 		return nil, false
 	}
-	state.ModTime = time.Unix(mtime, 0).UTC()
+	state.Inode = uint64(inodeBits)
+	if mtimeNs != 0 {
+		state.ModTime = time.Unix(0, mtimeNs).UTC()
+	} else {
+		state.ModTime = time.Unix(mtime, 0).UTC()
+	}
 	if chunkJSON != "" {
-		_ = json.Unmarshal([]byte(chunkJSON), &state.Chunks)
+		if err := json.Unmarshal([]byte(chunkJSON), &state.Chunks); err != nil {
+			// A corrupt chunk list must not be trusted: clearing it makes
+			// Unchanged re-read the file instead of recording chunks the
+			// snapshot cannot restore from.
+			state.Chunks = nil
+			state.Digest = ""
+		}
 	}
 	return &state, true
 }
@@ -140,7 +180,13 @@ func (i *Index) Unchanged(ctx context.Context, path string, size int64, modTime 
 	if state.Size != size {
 		return state, false
 	}
-	if !state.ModTime.Equal(modTime.UTC().Truncate(time.Second)) {
+	if state.ModTime.Nanosecond() == 0 && state.ModTime.Unix() != 0 {
+		// Legacy row recorded at second precision: compare at that precision
+		// once; the touch that follows stores the nanosecond value.
+		if state.ModTime.Unix() != modTime.UTC().Unix() {
+			return state, false
+		}
+	} else if !state.ModTime.Equal(modTime.UTC()) {
 		return state, false
 	}
 	if state.Inode != 0 && inode != 0 && state.Inode != inode {
@@ -165,12 +211,12 @@ func (i *Index) Put(ctx context.Context, state FileState, generation int64) erro
 		chunkJSON = string(raw)
 	}
 	_, err := i.db.ExecContext(ctx, `
-		INSERT INTO files (path, size, mtime, digest, chunks, mode, generation, inode)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO files (path, size, mtime, mtime_ns, digest, chunks, mode, generation, inode)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(path) DO UPDATE SET size = excluded.size, mtime = excluded.mtime,
-			digest = excluded.digest, chunks = excluded.chunks, mode = excluded.mode,
-			generation = excluded.generation, inode = excluded.inode`,
-		state.Path, state.Size, state.ModTime.UTC().Unix(), state.Digest, chunkJSON, state.Mode, generation, state.Inode)
+			mtime_ns = excluded.mtime_ns, digest = excluded.digest, chunks = excluded.chunks,
+			mode = excluded.mode, generation = excluded.generation, inode = excluded.inode`,
+		state.Path, state.Size, state.ModTime.UTC().Unix(), state.ModTime.UTC().UnixNano(), state.Digest, chunkJSON, state.Mode, generation, int64(state.Inode))
 	return err
 }
 
@@ -182,6 +228,10 @@ type Change struct {
 	Path       string
 	Generation int64
 	Inode      uint64
+	// ModTime and Mode, when set on a touch, refresh the remembered metadata
+	// (legacy second-precision rows, chmod-only changes).
+	ModTime time.Time
+	Mode    uint32
 }
 
 // Apply writes many updates in one transaction. The index is a cache, so a
@@ -196,18 +246,21 @@ func (i *Index) Apply(ctx context.Context, changes []Change) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	putStmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO files (path, size, mtime, digest, chunks, mode, generation, inode)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO files (path, size, mtime, mtime_ns, digest, chunks, mode, generation, inode)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(path) DO UPDATE SET size = excluded.size, mtime = excluded.mtime,
-			digest = excluded.digest, chunks = excluded.chunks, mode = excluded.mode,
-			generation = excluded.generation, inode = excluded.inode`)
+			mtime_ns = excluded.mtime_ns, digest = excluded.digest, chunks = excluded.chunks,
+			mode = excluded.mode, generation = excluded.generation, inode = excluded.inode`)
 	if err != nil {
 		return err
 	}
 	defer putStmt.Close()
 	touchStmt, err := tx.PrepareContext(ctx, `
 		UPDATE files SET generation = ?,
-			inode = CASE WHEN ? != 0 THEN ? ELSE inode END
+			inode = CASE WHEN ? != 0 THEN ? ELSE inode END,
+			mtime_ns = CASE WHEN ? != 0 THEN ? ELSE mtime_ns END,
+			mtime = CASE WHEN ? != 0 THEN ? ELSE mtime END,
+			mode = CASE WHEN ? != 0 THEN ? ELSE mode END
 		WHERE path = ?`)
 	if err != nil {
 		return err
@@ -223,8 +276,8 @@ func (i *Index) Apply(ctx context.Context, changes []Change) error {
 				}
 				chunkJSON = string(raw)
 			}
-			if _, err := putStmt.ExecContext(ctx, ch.State.Path, ch.State.Size, ch.State.ModTime.UTC().Unix(),
-				ch.State.Digest, chunkJSON, ch.State.Mode, ch.Generation, ch.State.Inode); err != nil {
+			if _, err := putStmt.ExecContext(ctx, ch.State.Path, ch.State.Size, ch.State.ModTime.UTC().Unix(), ch.State.ModTime.UTC().UnixNano(),
+				ch.State.Digest, chunkJSON, ch.State.Mode, ch.Generation, int64(ch.State.Inode)); err != nil {
 				return err
 			}
 			continue
@@ -233,7 +286,12 @@ func (i *Index) Apply(ctx context.Context, changes []Change) error {
 		if path == "" {
 			path = ch.State.Path
 		}
-		if _, err := touchStmt.ExecContext(ctx, ch.Generation, ch.Inode, ch.Inode, path); err != nil {
+		var ns, sec int64
+		if !ch.ModTime.IsZero() {
+			ns, sec = ch.ModTime.UTC().UnixNano(), ch.ModTime.UTC().Unix()
+		}
+		if _, err := touchStmt.ExecContext(ctx, ch.Generation, int64(ch.Inode), int64(ch.Inode),
+			ns, ns, ns, sec, ch.Mode, ch.Mode, path); err != nil {
 			return err
 		}
 	}
@@ -282,19 +340,18 @@ func (i *Index) DeleteTree(ctx context.Context, prefix string) error {
 	}
 	_, err := i.db.ExecContext(ctx, `
 		DELETE FROM files WHERE path = ? OR path = ?
-		 OR path LIKE ? ESCAPE '\'
-		 OR path LIKE ? ESCAPE '\'`,
+		 OR substr(path, 1, length(?)) = ?
+		 OR substr(path, 1, length(?)) = ?`,
 		slash, native,
-		likePrefix(slash+"/"),
-		likePrefix(native+string(filepath.Separator)),
+		slash+"/", slash+"/",
+		native+string(filepath.Separator), native+string(filepath.Separator),
 	)
 	return err
 }
 
-func likePrefix(prefix string) string {
-	replacer := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-	return replacer.Replace(prefix) + "%"
-}
+// Prefix matching uses substr rather than LIKE: SQLite LIKE is
+// case-insensitive for ASCII, so deleting /home/Foo would also forget
+// /home/foo on a case-sensitive filesystem.
 
 // PathsUnder lists indexed paths at or under prefix (slash-normalized match plus
 // native separator match for older Windows rows).
@@ -306,11 +363,11 @@ func (i *Index) PathsUnder(ctx context.Context, prefix string) ([]string, error)
 	}
 	rows, err := i.db.QueryContext(ctx, `
 		SELECT path FROM files WHERE path = ? OR path = ?
-		 OR path LIKE ? ESCAPE '\'
-		 OR path LIKE ? ESCAPE '\'`,
+		 OR substr(path, 1, length(?)) = ?
+		 OR substr(path, 1, length(?)) = ?`,
 		slash, native,
-		likePrefix(slash+"/"),
-		likePrefix(native+string(filepath.Separator)),
+		slash+"/", slash+"/",
+		native+string(filepath.Separator), native+string(filepath.Separator),
 	)
 	if err != nil {
 		return nil, err
@@ -394,19 +451,21 @@ func (i *Index) SetMeta(ctx context.Context, key, value string) error {
 // deletions are detected: everything seen during a scan is stamped with the
 // current generation, and whatever still carries an older one is gone.
 func (i *Index) NextGeneration(ctx context.Context) (int64, error) {
-	current, err := i.Meta(ctx, MetaGeneration)
+	// One atomic increment: a read-then-write pair lets two overlapping runs
+	// share a generation, which makes each treat the other's files as deleted.
+	var gen int64
+	err := i.db.QueryRowContext(ctx, `
+		INSERT INTO meta (key, value) VALUES (?, '1')
+		ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1
+		RETURNING CAST(value AS INTEGER)`, MetaGeneration).Scan(&gen)
 	if err != nil {
 		return 0, err
 	}
-	var gen int64
-	if current != "" {
-		if _, err := fmt.Sscanf(current, "%d", &gen); err != nil {
-			gen = 0
+	if gen <= 0 {
+		gen = 1
+		if err := i.SetMeta(ctx, MetaGeneration, "1"); err != nil {
+			return 0, err
 		}
-	}
-	gen++
-	if err := i.SetMeta(ctx, MetaGeneration, fmt.Sprintf("%d", gen)); err != nil {
-		return 0, err
 	}
 	return gen, nil
 }
@@ -425,6 +484,16 @@ func (i *Index) Generation(ctx context.Context) (int64, error) {
 // Reset clears the cache, forcing the next backup to re-read everything. It is
 // the recovery path for a corrupted or mistrusted index.
 func (i *Index) Reset(ctx context.Context) error {
-	_, err := i.db.ExecContext(ctx, `DELETE FROM files; DELETE FROM meta`)
-	return err
+	tx, err := i.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM files`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM meta`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

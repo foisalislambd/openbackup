@@ -27,18 +27,25 @@ func (r *Runner) VerifySample(ctx context.Context, limit int) (store.IntegrityRu
 	}
 	defer dec.Close()
 
-	run := store.IntegrityRun{StartedAt: started, Checked: len(chunks)}
+	run := store.IntegrityRun{StartedAt: started}
 	var failedDigests []string
 	var notes []string
 	for _, chunk := range chunks {
 		if ctx.Err() != nil {
 			return run, ctx.Err()
 		}
-		ok, detail := r.checkChunk(ctx, dec, chunk)
-		if err := r.db.RecordChunkCheck(ctx, chunk.Digest, ok, detail); err != nil {
+		outcome, detail := r.checkChunk(ctx, dec, chunk)
+		run.Checked++
+		// Record every outcome so sampling rotates, but only definitive
+		// corruption counts as a failure: a transient storage error (S3
+		// timeout, busy disk) must not raise an integrity alarm.
+		if err := r.db.RecordChunkCheck(ctx, chunk.Digest, outcome != checkFailed, detail); err != nil {
 			return run, err
 		}
-		if ok {
+		if outcome != checkFailed {
+			if outcome == checkTransient {
+				r.log.Warn("integrity check could not read blob", "digest", chunk.Digest, "detail", detail)
+			}
 			continue
 		}
 		run.Failed++
@@ -46,7 +53,11 @@ func (r *Runner) VerifySample(ctx context.Context, limit int) (store.IntegrityRu
 			failedDigests = append(failedDigests, chunk.Digest)
 		}
 		if len(notes) < 5 {
-			notes = append(notes, chunk.Digest[:8]+": "+detail)
+			short := chunk.Digest
+			if len(short) > 8 {
+				short = short[:8]
+			}
+			notes = append(notes, short+": "+detail)
 		}
 		r.log.Error("integrity check failed", "digest", chunk.Digest, "detail", detail)
 	}
@@ -75,32 +86,48 @@ func (r *Runner) VerifySample(ctx context.Context, limit int) (store.IntegrityRu
 	return run, nil
 }
 
-func (r *Runner) checkChunk(ctx context.Context, dec *codec.Codec, chunk store.ChunkSample) (bool, string) {
+type checkOutcome int
+
+const (
+	checkOK checkOutcome = iota
+	// checkFailed is definitive: the blob is missing or its bytes are wrong.
+	checkFailed
+	// checkTransient means the blob could not be read right now; nothing is
+	// known about its integrity.
+	checkTransient
+)
+
+func (r *Runner) checkChunk(ctx context.Context, dec *codec.Codec, chunk store.ChunkSample) (checkOutcome, string) {
 	blob, err := r.blobs.Get(ctx, chunk.Digest)
 	if err != nil {
 		if errors.Is(err, store.ErrBlobNotFound) {
-			return false, "blob missing"
+			return checkFailed, "blob missing"
 		}
-		return false, err.Error()
+		if errors.Is(err, store.ErrBlobCorrupt) {
+			return checkFailed, err.Error()
+		}
+		return checkTransient, err.Error()
 	}
 	if chunk.StoredBytes > 0 && int64(len(blob)) != chunk.StoredBytes {
-		return false, "stored size does not match the index"
+		return checkFailed, "stored size does not match the index"
 	}
 	sealed := codec.IsEncrypted(blob)
 	if sealed != chunk.Encrypted {
-		return false, "encryption flag does not match the blob"
+		return checkFailed, "encryption flag does not match the blob"
 	}
 	if sealed {
-		return true, ""
+		// Presence, size and header only: without the key the server cannot
+		// verify the AEAD tag. The agent verifies on restore.
+		return checkOK, ""
 	}
 	plain, err := dec.Decode(blob)
 	if err != nil {
-		return false, "could not decode blob"
+		return checkFailed, "could not decode blob"
 	}
 	if !store.VerifyDigest(chunk.Digest, plain) {
-		return false, "content does not match its digest"
+		return checkFailed, "content does not match its digest"
 	}
-	return true, ""
+	return checkOK, ""
 }
 
 func (r *Runner) reconcileAlerts(ctx context.Context) error {
@@ -120,6 +147,9 @@ func (r *Runner) reconcileAlerts(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	// Close before querying again: the database has a single connection, and
+	// an open cursor would block the nested queries.
+	rows.Close()
 	for _, id := range ids {
 		if err := r.db.ReconcileDeviceAlerts(ctx, id); err != nil {
 			return err

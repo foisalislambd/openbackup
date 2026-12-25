@@ -15,6 +15,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# CI only reads the repository. Without this block the token gets the
+# repository's default (often write) permissions, and every job runs
+# third-party build scripts (npm, Go modules) with it in reach.
+permissions:
+  contents: read
+
 env:
   # Not ./... : the dashboard's node_modules can contain Go files from npm
   # packages, and those are not ours to build or test.
@@ -24,6 +30,7 @@ jobs:
   version:
     name: Version file
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -91,6 +98,7 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -119,6 +127,7 @@ jobs:
   lint:
     name: Format and vet
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -128,7 +137,7 @@ jobs:
 
       - name: gofmt
         run: |
-          unformatted=$(gofmt -l . | grep -v '^web/node_modules/' || true)
+          unformatted=$(gofmt -l . | grep -v -e '^web/node_modules/' -e '^desktop/frontend/node_modules/' || true)
           if [ -n "$unformatted" ]; then
             echo "these files need gofmt:"
             echo "$unformatted"
@@ -155,6 +164,7 @@ jobs:
   cross:
     name: Cross-compile
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -179,6 +189,7 @@ jobs:
   web:
     name: Dashboard
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -214,6 +225,7 @@ jobs:
   desktop:
     name: Desktop app (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -249,10 +261,19 @@ jobs:
         working-directory: desktop/frontend
       - run: npm run typecheck
         working-directory: desktop/frontend
+      - run: npm run lint
+        working-directory: desktop/frontend
 
-      - name: go vet
-        run: go vet ./...
+      - name: go vet and test
+        run: |
+          go vet ./...
+          go test -count=1 ./...
         working-directory: desktop
+
+      - name: desktop go.mod is tidy
+        run: |
+          go mod tidy
+          git diff --exit-code -- desktop/go.mod desktop/go.sum
 
       # Wails builds the frontend itself, so this also proves the embed works.
       - name: Build (Linux)
@@ -321,6 +342,7 @@ jobs:
   docker:
     name: Container image
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -387,6 +409,7 @@ jobs:
   s3:
     name: S3-compatible storage
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       # Adobe S3 mock, not AWS and not MinIO. The digest is the image the
       # local round trip passed against. MinIO's registry was not reachable

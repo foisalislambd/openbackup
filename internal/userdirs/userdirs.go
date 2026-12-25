@@ -57,6 +57,8 @@ var order = []Kind{KindDesktop, KindDocuments, KindPictures, KindVideos, KindMus
 func Detect() []Dir {
 	found := detect()
 	out := make([]Dir, 0, len(order))
+	seen := make(map[string]bool, len(order))
+	home := Home()
 	for _, kind := range order {
 		path, ok := found[kind]
 		if !ok || path == "" {
@@ -66,6 +68,20 @@ func Detect() []Dir {
 		if err != nil {
 			abs = path
 		}
+		abs = filepath.Clean(abs)
+		// A well-known folder must never resolve to the filesystem root or
+		// the whole home directory: a misconfigured XDG entry or registry
+		// value would otherwise turn "back up Documents" into "back up
+		// everything", selected by default.
+		if abs == filepath.VolumeName(abs)+string(filepath.Separator) || (home != "" && abs == filepath.Clean(home)) {
+			continue
+		}
+		// Two kinds pointing at one folder (Documents redirected into
+		// Pictures, say) must not back the same tree up twice.
+		if seen[abs] {
+			continue
+		}
+		seen[abs] = true
 		st, statErr := os.Stat(abs)
 		out = append(out, Dir{
 			Kind:      kind,

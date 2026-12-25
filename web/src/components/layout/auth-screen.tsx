@@ -35,9 +35,10 @@ export function AuthScreen({ mode, onDone }: { mode: 'setup' | 'signin'; onDone:
           className="mt-8 space-y-5"
           onSubmit={(event) => {
             event.preventDefault()
+            if (busy) return
             setBusy(true)
             setError(undefined)
-            const action = setup ? api.setup(email, password) : api.login(email, password)
+            const action = setup ? api.setup(email.trim(), password) : api.login(email.trim(), password)
             action.then(
               () => {
                 // Reset before handing over: if the post-login bootstrap stalls,
@@ -60,6 +61,9 @@ export function AuthScreen({ mode, onDone }: { mode: 'setup' | 'signin'; onDone:
                 className={`${inputClass} !mt-0 pl-10`}
                 type="email"
                 required
+                autoFocus
+                autoCapitalize="none"
+                spellCheck={false}
                 autoComplete="username"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -80,7 +84,9 @@ export function AuthScreen({ mode, onDone }: { mode: 'setup' | 'signin'; onDone:
               />
               <button
                 type="button"
-                className="absolute top-1/2 right-3 -translate-y-1/2 text-xs font-semibold text-gray-500 hover:text-gray-800"
+                className="absolute top-1/2 right-3 -translate-y-1/2 rounded px-1 text-xs font-semibold text-gray-500 hover:text-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/40 dark:hover:text-gray-200"
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                aria-pressed={showPassword}
                 onClick={() => setShowPassword((v) => !v)}
               >
                 {showPassword ? 'Hide' : 'Show'}

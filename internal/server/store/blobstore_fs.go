@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/foisalislambd/openbackup/internal/hash"
 )
@@ -32,6 +33,18 @@ type FSBlobs struct {
 	// individual files under blobs/ and are not listed here.
 	packed map[string]packLoc
 	packs  map[string]*packInfo
+	// looseLocks stripe loose-blob put/delete by digest prefix so a Put and a
+	// Delete of the same digest cannot interleave into "Put saw it existed,
+	// Delete removed it, Put reported success".
+	looseLocks [64]sync.Mutex
+}
+
+func (b *FSBlobs) looseLock(digest string) *sync.Mutex {
+	var n int
+	for i := 0; i < 2 && i < len(digest); i++ {
+		n = n*16 + int(digest[i])
+	}
+	return &b.looseLocks[n%len(b.looseLocks)]
 }
 
 // compile-time check that the filesystem backend satisfies the interface.
@@ -91,8 +104,8 @@ func checkPackFormat(root string) error {
 		return err
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
-		return fmt.Errorf("store: pack-format: %w", err)
+	if err != nil || n < 1 {
+		return fmt.Errorf("store: pack-format: invalid value %q", strings.TrimSpace(string(data)))
 	}
 	if n > supportedPackFormat {
 		return fmt.Errorf("store: repository pack format %d is newer than this server (%d); refusing to open", n, supportedPackFormat)
@@ -100,8 +113,22 @@ func checkPackFormat(root string) error {
 	return nil
 }
 
+// notePackFormat durably records that this repository contains version-2
+// packs. It must land before the first v2 pack is published, and survive a
+// power cut, or an older binary could be pointed at the directory and fail
+// to read (or worse, misread) the packs.
 func notePackFormat(root string) error {
-	return os.WriteFile(packFormatPath(root), []byte(strconv.Itoa(supportedPackFormat)+"\n"), 0o640)
+	if data, err := os.ReadFile(packFormatPath(root)); err == nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && n >= supportedPackFormat {
+			return nil // already recorded; rewriting it on every pack is waste
+		}
+	}
+	tmpDir := filepath.Join(root, "tmp")
+	if err := writeDurable(tmpDir, packFormatPath(root),
+		[]byte(strconv.Itoa(supportedPackFormat)+"\n")); err != nil {
+		return err
+	}
+	return syncDir(root)
 }
 
 // FreeBytesOverride replaces the filesystem reading. It is nil outside tests.
@@ -158,6 +185,9 @@ func (b *FSBlobs) putLoose(digest string, blob []byte) (written int64, err error
 	if err := hash.Validate(digest); err != nil {
 		return 0, err
 	}
+	lock := b.looseLock(digest)
+	lock.Lock()
+	defer lock.Unlock()
 	final := b.path(digest)
 	if _, err := os.Stat(final); err == nil {
 		// Already stored, and content addressing guarantees the bytes match.
@@ -207,6 +237,16 @@ func (b *FSBlobs) putLoose(digest string, blob []byte) (written int64, err error
 		}
 		return 0, err
 	}
+	// Sync the shard directory (and its parent, which may have just been
+	// created): without it a power cut can drop the new directory entry
+	// after Put reported success and the metadata row committed, leaving a
+	// snapshot that references a blob that is not there.
+	if err = syncDir(filepath.Dir(final)); err != nil {
+		return 0, err
+	}
+	if err = syncDir(filepath.Dir(filepath.Dir(final))); err != nil {
+		return 0, err
+	}
 	return int64(len(blob)), nil
 }
 
@@ -218,11 +258,26 @@ func (b *FSBlobs) Get(_ context.Context, digest string) ([]byte, error) {
 	if data, ok, err := b.packGet(digest); ok || err != nil {
 		return data, err
 	}
-	data, err := os.ReadFile(b.path(digest))
+	f, err := os.Open(b.path(digest))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrBlobNotFound
 	}
-	return data, err
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if st.Size() > maxBlobBytes {
+		return nil, fmt.Errorf("store: blob %s is %d bytes, over the %d byte limit: %w", digest, st.Size(), maxBlobBytes, ErrBlobCorrupt)
+	}
+	data := make([]byte, st.Size())
+	if _, err := io.ReadFull(f, data); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // Open streams a blob.
@@ -254,13 +309,17 @@ func (b *FSBlobs) Delete(_ context.Context, digest string) error {
 	if err := hash.Validate(digest); err != nil {
 		return err
 	}
-	if err := b.packDelete(digest); err != nil {
-		if !errors.Is(err, errNotPacked) {
-			return err
-		}
-	} else {
-		return nil
+	// Remove both copies: the same digest can exist loose and packed (for
+	// example a plaintext and an encrypted encoding straddling the pack
+	// threshold, or a crash-recovery duplicate). Deleting only one would
+	// leave the supposedly deleted data readable.
+	packErr := b.packDelete(digest)
+	if packErr != nil && !errors.Is(packErr, errNotPacked) {
+		return packErr
 	}
+	lock := b.looseLock(digest)
+	lock.Lock()
+	defer lock.Unlock()
 	err := os.Remove(b.path(digest))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -271,7 +330,7 @@ func (b *FSBlobs) Delete(_ context.Context, digest string) error {
 // Walk visits every stored digest. Garbage collection uses it to find blobs the
 // database no longer references, for example after a crash between the blob
 // write and the metadata commit.
-func (b *FSBlobs) Walk(ctx context.Context, fn func(digest string, size int64) error) error {
+func (b *FSBlobs) Walk(ctx context.Context, fn func(digest string, size int64, modTime time.Time) error) error {
 	blobs := filepath.Join(b.root, "blobs")
 	err := filepath.WalkDir(blobs, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -287,6 +346,12 @@ func (b *FSBlobs) Walk(ctx context.Context, fn func(digest string, size int64) e
 		if hash.Validate(name) != nil {
 			return nil
 		}
+		// Only count a file that sits in its own shard: a blob in the wrong
+		// directory is not reachable by Get, and counting it here would make
+		// the integrity checker report a missing blob as present.
+		if path != b.path(name) {
+			return nil
+		}
 		info, err := d.Info()
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -294,7 +359,10 @@ func (b *FSBlobs) Walk(ctx context.Context, fn func(digest string, size int64) e
 			}
 			return err
 		}
-		return fn(name, info.Size())
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		return fn(name, info.Size(), info.ModTime())
 	})
 	if err != nil {
 		return err

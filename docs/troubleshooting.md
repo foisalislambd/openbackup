@@ -137,13 +137,16 @@ concern for a release download.
 click the tray icon. If it is genuinely gone, delete `desktop.lock` from the state
 directory.
 
-**A blank window.** The WebView2 runtime is missing or broken on Windows. Install
-Microsoft's Evergreen WebView2 runtime; `wails doctor` reports it if you are
-building from source.
+**A blank window.** On Windows the WebView2 runtime may be missing or broken:
+install Microsoft's Evergreen WebView2 runtime. On Linux the app needs
+WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian/Ubuntu). `wails doctor`
+reports both if you are building from source.
 
-**It says the agent is not running.** The app is a client; the background service
-does the work. Install it: **Diagnostics → start the service**, or
-`openbackup service install`.
+**It says backups are not running.** The engine runs inside the app; use
+**Start backups** on the Overview screen. If it still does not start, check
+**Diagnostics** and the log folder it points to. A leftover CLI agent from an
+older install can also hold the control channel — `openbackup service stop`
+releases it.
 
 ## Logs
 
